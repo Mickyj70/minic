@@ -91,6 +91,17 @@ runtime_processes() {
         }
     }'
 }
+sample_runtime_rss() {
+    ps -axo pid=,ppid=,rss=,comm= | awk -v engine="$engine" '{
+        name = $4
+        sub(/^.*\//, "", name)
+        if (engine == "docker" && name ~ /^(Docker|com\.docker\..*|dockerd|containerd.*|vpnkit)$/ ||
+            engine != "docker" && name ~ /^(podman|vfkit|gvproxy|krunkit|conmon|pasta|rootlessport|slirp4netns|aardvark-dns)$/) {
+            rss += $3
+            count++
+        }
+    } END {printf "%d\t%d\n", rss, count}'
+}
 snapshot() {
     host_memory > "$output/host-$1.txt"
     ps -axo pid=,ppid=,rss=,comm= | runtime_processes > "$output/processes-$1.txt"
@@ -117,9 +128,14 @@ plain_podman_up() {
         --memory 96m --publish "127.0.0.1:$port:8080" --env ADMINER_DEFAULT_SERVER=db docker.io/library/adminer:5
 }
 snapshot idle
+idle_rss=$(sample_runtime_rss)
+printf 'epoch_seconds\truntime_rss_kib\tprocess_count\n' > "$output/runtime-rss.tsv"
 (
     while true; do
-        date +%s
+        now=$(date +%s)
+        rss=$(sample_runtime_rss)
+        printf '%s\t%s\n' "$now" "$rss" >> "$output/runtime-rss.tsv"
+        printf '%s\n' "$now"
         host_memory
         sleep 1
     done
@@ -159,5 +175,15 @@ for image in docker.io/library/postgres:17-alpine docker.io/library/adminer:5; d
     printf '%s ' "$image"
     "${runtime[@]}" image inspect --format '{{.Id}}' "$image"
 done > "$output/images.txt"
+kill "$sampler" 2>/dev/null || true
+wait "$sampler" 2>/dev/null || true
+sampler=
+awk -v idle="${idle_rss%%$'\t'*}" '
+    BEGIN {peak = idle}
+    NR > 1 && $2 > peak {peak = $2}
+    END {
+        printf "runtime_idle_rss_mib=%.1f\nruntime_sampled_peak_rss_mib=%.1f\n", idle/1024, peak/1024
+    }
+' "$output/runtime-rss.tsv" >> "$output/measurement.pending"
 mv "$output/measurement.pending" "$output/measurement.txt"
 printf 'Measurements written to %s\n' "$output"

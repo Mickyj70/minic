@@ -19,3 +19,7 @@ Used memory is estimated as Linux `MemTotal - MemAvailable`. Idle guest memory d
 The Linux deployment test in the same 1 GiB guest passed Quadlet startup, 30 HTTP requests, reboot recovery, and PostgreSQL restore into a second volume. Linux reported about 481 MiB available after the request loop.
 
 Use [the benchmark script](scripts/benchmark.sh) for cached and cold runs. Repeat samples on the target host before drawing a performance conclusion. A Docker baseline and cold-run results are pending.
+
+For the Mac comparison, run each engine separately with matching CPU and guest memory settings and use the same workload image IDs. The script records host-side runtime process RSS at idle and once a second through startup and light load. RSS is summed across recognized helpers, can count shared pages more than once, and can miss memory charged to the hypervisor or kernel. Read it alongside the host memory snapshots and the Podman guest measurements.
+
+A separate cached minic run with the RSS sampler enabled reached HTTP readiness in **5.692 s**. The recognized host runtime processes used **53.0 MiB RSS at idle** and **73.1 MiB at the sampled peak**. These figures describe host processes. The Linux guest has its own memory usage.
