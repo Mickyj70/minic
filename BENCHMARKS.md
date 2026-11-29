@@ -35,3 +35,7 @@ Single-run comparison with each engine running separately and the same Compose w
 | Docker Desktop, cold images | 99.217 s | 827.9 MiB | 859.2 MiB |
 
 Cold timing includes the image downloads. Every run started with its guest already booted. The process RSS results reflect these configurations and image revisions. A controlled engine comparison still needs matching VM resources, pinned images, repeated runs, and a Docker Engine baseline on Linux.
+
+## Startup profile
+
+On the running 1 GiB Mac guest with cached images, `minic --timing up` reported **5.638 s** for a fresh PostgreSQL volume and app. Waiting for the database health check took **4.096 s**. The 25 Podman calls took **1.992 s** in total, including calls made during that wait. Running `up` again against the healthy stack took **1.384 s**, with **61 ms** spent on the dependency health check. These timings end when `up` returns. The earlier benchmark measures readiness over HTTP.

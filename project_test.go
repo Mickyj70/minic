@@ -114,7 +114,7 @@ func TestResumeAfterInterruptedStart(t *testing.T) {
 		t.Fatal(err)
 	}
 	notFound := exec.Command("false").Run()
-	creates, starts := 0, 0
+	creates, starts, runningChecks := 0, 0, 0
 	b := backend{execute: func(_ context.Context, args ...string) (string, error) {
 		switch args[1] {
 		case "container":
@@ -128,6 +128,7 @@ func TestResumeAfterInterruptedStart(t *testing.T) {
 				if strings.Contains(args[4], owner) {
 					return p.id, nil
 				}
+				runningChecks++
 				return "false", nil
 			}
 		case "create":
@@ -150,7 +151,7 @@ func TestResumeAfterInterruptedStart(t *testing.T) {
 	if err := b.startService(t.Context(), p, "app", "sha256:test", "hash"); err != nil {
 		t.Fatal(err)
 	}
-	if creates != 1 || starts != 2 {
-		t.Fatalf("got %d creates and %d starts", creates, starts)
+	if creates != 1 || starts != 2 || runningChecks != 1 {
+		t.Fatalf("got %d creates, %d starts, and %d running checks", creates, starts, runningChecks)
 	}
 }

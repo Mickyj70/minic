@@ -24,6 +24,35 @@ Open [Adminer](http://127.0.0.1:18080/) and select PostgreSQL. Enter `db` as the
 
 The first `up` downloads the VM and images. After those downloads, cached projects can start offline. The VM remains available to other projects until you stop it. The default VM has 2 vCPUs and 2048 MiB of RAM. To choose different resources, run `./minic vm start --cpus 2 --memory 1024` before the first `up`. `vm status` shows the state. `vm stop` checks for running rootless containers and accepts `--force` when you intend to stop them with the VM. Keep Podman’s machine named `minic` for this tool.
 
+### Run your own backend
+
+Start with a prebuilt Linux ARM64 image or a multi-architecture image that includes ARM64. In your backend project, create a `compose.yaml` like this and set `BACKEND_IMAGE` to your image reference in the project’s `.env` or shell.
+
+```yaml
+services:
+  api:
+    image: "${BACKEND_IMAGE:?Set BACKEND_IMAGE}"
+    ports:
+      - "8080:3000"
+```
+
+Change `3000` to the port your app listens on inside the container. Configure the app to listen on `0.0.0.0` inside the container. The mapping makes it available at `http://127.0.0.1:8080` on the Mac. Add required app settings under `environment`. For a database in the same project, use the database service name as the hostname and follow the sample’s named volume and readiness check.
+
+From the backend project directory, run the following with the path to your built minic binary.
+
+```sh
+MINIC=/absolute/path/to/minic
+"$MINIC" doctor
+"$MINIC" --timing up
+"$MINIC" ps
+"$MINIC" logs api
+curl -i http://127.0.0.1:8080/
+"$MINIC" down
+"$MINIC" vm stop
+```
+
+`--timing` reports elapsed startup time, cumulative Podman command time, and dependency health waits. These measurements overlap because Podman calls also happen during health waits and VM checks. Keep the Compose file path stable so later runs find their existing volumes.
+
 If Podman reports a successful VM start but minic cannot reach the guest, check `podman machine inspect minic` and `podman --connection minic version`. A fresh guest can fail in Fedora CoreOS initialization on Apple Silicon. [Upstream Podman issue](https://github.com/podman-container-tools/podman/issues/28439)
 
 ## Compose support

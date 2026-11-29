@@ -25,6 +25,7 @@ const hashLabel = "io.minic.config"
 type backend struct {
 	mac     bool
 	execute func(context.Context, ...string) (string, error)
+	timing  *startupTiming
 }
 
 func podman(ctx context.Context, args ...string) (string, error) {

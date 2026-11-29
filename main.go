@@ -11,21 +11,26 @@ import (
 	"runtime"
 	"strings"
 	"syscall"
+	"time"
 )
 
-const usage = "usage: minic [-f compose.yaml] {doctor|up|down|ps|logs [service]|deploy|vm start|vm stop|vm status}"
+const usage = "usage: minic [-f compose.yaml] [--timing] {doctor|up|down|ps|logs [service]|deploy|vm start|vm stop|vm status}"
 
 func run(ctx context.Context, b backend, args []string, out io.Writer) error {
 	flags := flag.NewFlagSet("minic", flag.ContinueOnError)
 	flags.SetOutput(out)
 	flags.Usage = func() { fmt.Fprintln(out, usage) }
 	file := flags.String("f", "compose.yaml", "Compose file")
+	showTiming := flags.Bool("timing", false, "report startup timings for up")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
 	args = flags.Args()
 	if len(args) == 0 {
 		return errors.New(usage)
+	}
+	if *showTiming && args[0] != "up" {
+		return errors.New("--timing applies to up")
 	}
 	if args[0] == "vm" {
 		return runVM(ctx, b, args[1:], out)
@@ -42,7 +47,24 @@ func run(ctx context.Context, b backend, args []string, out io.Writer) error {
 	if command == "deploy" && b.mac {
 		return errors.New("deploy is available on Linux")
 	}
+	if *showTiming {
+		timing := &startupTiming{started: time.Now()}
+		b.timing = timing
+		execute := b.execute
+		b.execute = func(ctx context.Context, args ...string) (string, error) {
+			start := time.Now()
+			result, err := execute(ctx, args...)
+			timing.podman += time.Since(start)
+			timing.calls++
+			return result, err
+		}
+		defer timing.report(out)
+	}
+	parseStarted := time.Now()
 	p, err := loadProject(ctx, *file)
+	if b.timing != nil {
+		b.timing.config = time.Since(parseStarted)
+	}
 	if err != nil {
 		return fmt.Errorf("Compose project: %w", err)
 	}
@@ -79,7 +101,12 @@ func run(ctx context.Context, b backend, args []string, out io.Writer) error {
 		}
 		defer release()
 		if command == "up" {
-			if err := b.startVM(ctx, 2, 2048); err != nil {
+			vmStarted := time.Now()
+			err := b.startVM(ctx, 2, 2048)
+			if b.timing != nil {
+				b.timing.vm = time.Since(vmStarted)
+			}
+			if err != nil {
 				return err
 			}
 		} else {
@@ -97,7 +124,12 @@ func run(ctx context.Context, b backend, args []string, out io.Writer) error {
 		}
 	}
 	if !b.mac || command != "up" {
-		if err := b.checkEngine(ctx); err != nil {
+		engineStarted := time.Now()
+		err := b.checkEngine(ctx)
+		if b.timing != nil {
+			b.timing.vm = time.Since(engineStarted)
+		}
+		if err != nil {
 			return err
 		}
 	}
@@ -107,6 +139,18 @@ func run(ctx context.Context, b backend, args []string, out io.Writer) error {
 	}
 	defer release()
 	return runProject(ctx, b, p, command, args[1:], out)
+}
+
+type startupTiming struct {
+	started                    time.Time
+	config, vm, health, podman time.Duration
+	calls                      int
+}
+
+func (t *startupTiming) report(out io.Writer) {
+	fmt.Fprintf(out, "Startup timing (overlapping phases)\n  Total: %v\n  Compose config: %v\n  VM and engine check: %v\n  Podman calls: %d in %v\n  Dependency health waits: %v\n",
+		time.Since(t.started).Round(time.Millisecond), t.config.Round(time.Millisecond), t.vm.Round(time.Millisecond),
+		t.calls, t.podman.Round(time.Millisecond), t.health.Round(time.Millisecond))
 }
 
 func runProject(ctx context.Context, b backend, p *project, command string, args []string, out io.Writer) error {

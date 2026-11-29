@@ -112,6 +112,10 @@ func (b backend) image(ctx context.Context, image string) (string, error) {
 }
 
 func (b backend) waitHealthy(ctx context.Context, name string) error {
+	if b.timing != nil {
+		started := time.Now()
+		defer func() { b.timing.health += time.Since(started) }()
+	}
 	waitCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	ticker := time.NewTicker(time.Second)
@@ -222,6 +226,8 @@ func (b backend) startService(ctx context.Context, p *project, name, imageID, ha
 		if _, err := b.run(ctx, args...); err != nil {
 			return err
 		}
+		_, err := b.run(ctx, "start", cname)
+		return err
 	}
 	running, err := b.run(ctx, "container", "inspect", "--format", "{{.State.Running}}", cname)
 	if err != nil || running == "true" {
