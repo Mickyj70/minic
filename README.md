@@ -8,11 +8,15 @@ Build with Go 1.25 or later. Install Podman separately. On Apple Silicon, use a 
 
 ```sh
 brew install podman
+git clone https://github.com/Mickyj70/minic.git
+cd minic
 go build -o minic .
 ./minic -f examples/postgres/compose.yaml doctor
 ./minic -f examples/postgres/compose.yaml up
 ./minic -f examples/postgres/compose.yaml ps
 ```
+
+On Linux, install rootless Podman through your distribution and start with the clone step. Skip `vm stop` on Linux, where containers run directly on the host. To use a prebuilt archive, extract the package for your OS and architecture and run the bundled `./minic` and example from the extracted directory.
 
 Open [Adminer](http://127.0.0.1:18080/) and select PostgreSQL. Enter `db` as the server and `minic` as the database and username. The local demo password is `minic-local-demo`. The database is reachable on the project network and has no published port.
 
