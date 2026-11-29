@@ -1,0 +1,156 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+func fixture(t *testing.T, contents string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "compose.yaml")
+	if err := os.WriteFile(path, []byte(contents), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestSample(t *testing.T) {
+	t.Setenv("APP_PORT", "18431")
+	p, err := loadProject(t.Context(), "examples/postgres/compose.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(p.order, []string{"db", "web"}) {
+		t.Fatalf("unexpected order %v", p.order)
+	}
+	if got := publish(p.Services["web"].Ports[0]); got != "127.0.0.1:18431:8080/tcp" {
+		t.Fatal(got)
+	}
+	db := serviceOptions(p, p.Services["db"])
+	if got := strings.Join(db, " "); !strings.Contains(got, `--health-cmd ["pg_isready",`) || !strings.Contains(got, "--memory 201326592") {
+		t.Fatal(got)
+	}
+	units := unitFiles(p, map[string]string{
+		p.Services["db"].Image:  "sha256:db",
+		p.Services["web"].Image: "sha256:web",
+	})
+	if !strings.Contains(units[p.container("db")+".container"], "Notify=healthy\n") {
+		t.Fatal(units)
+	}
+	if !strings.Contains(units[p.container("web")+".container"], "After="+p.container("db")+".service") {
+		t.Fatal(units)
+	}
+}
+
+func TestDotEnv(t *testing.T) {
+	const name = "MINIC_TEST_COMPOSE_PORT"
+	if _, exists := os.LookupEnv(name); exists {
+		t.Skip("test environment overrides fixture variable")
+	}
+	file := fixture(t, `services:
+  app:
+    image: docker.io/library/nginx:alpine
+    ports: ["${MINIC_TEST_COMPOSE_PORT}:80"]
+`)
+	if err := os.WriteFile(filepath.Join(filepath.Dir(file), ".env"), []byte(name+"=18888\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	p, err := loadProject(t.Context(), file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := publish(p.Services["app"].Ports[0]); got != "127.0.0.1:18888:80/tcp" {
+		t.Fatal(got)
+	}
+}
+
+func TestValidationBeforeVM(t *testing.T) {
+	cases := []struct{ name, field, message string }{
+		{"build", "build: .", "services.app.build"},
+		{"bind", "volumes: ['./host:/container']", "named mounts"},
+		{"long-port", "ports: [{target: 80, published: '8080'}]", "short syntax"},
+		{"random-port", "ports: ['80']", "fixed host:container"},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			path := fixture(t, "services:\n  app:\n    image: example:tag\n    "+test.field+"\n")
+			b := backend{mac: true, execute: func(context.Context, ...string) (string, error) {
+				t.Fatal("called backend for invalid project")
+				return "", nil
+			}}
+			err := run(t.Context(), b, []string{"-f", path, "up"}, &bytes.Buffer{})
+			if err == nil || !strings.Contains(err.Error(), test.message) {
+				t.Fatalf("unexpected error %v", err)
+			}
+		})
+	}
+}
+
+func TestProjectIdentity(t *testing.T) {
+	const config = "services:\n  app:\n    image: example:tag\n"
+	a, err := loadProject(t.Context(), fixture(t, config))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := loadProject(t.Context(), fixture(t, config))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.id == b.id || a.container("app") == b.container("app") {
+		t.Fatal("project collision")
+	}
+}
+
+func TestResumeAfterInterruptedStart(t *testing.T) {
+	p, err := loadProject(t.Context(), fixture(t, "services:\n  app:\n    image: example:tag\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	notFound := exec.Command("false").Run()
+	creates, starts := 0, 0
+	b := backend{execute: func(_ context.Context, args ...string) (string, error) {
+		switch args[1] {
+		case "container":
+			switch args[2] {
+			case "exists":
+				if creates == 0 {
+					return "", notFound
+				}
+				return "", nil
+			case "inspect":
+				if strings.Contains(args[4], owner) {
+					return p.id, nil
+				}
+				return "false", nil
+			}
+		case "create":
+			creates++
+			return "", nil
+		case "start":
+			starts++
+			if starts == 1 {
+				return "", context.Canceled
+			}
+			return "", nil
+		}
+		t.Fatalf("unexpected backend arguments: %v", args)
+		return "", nil
+	}}
+	err = b.startService(t.Context(), p, "app", "sha256:test", "hash")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("wanted canceled first start, got %v", err)
+	}
+	if err := b.startService(t.Context(), p, "app", "sha256:test", "hash"); err != nil {
+		t.Fatal(err)
+	}
+	if creates != 1 || starts != 2 {
+		t.Fatalf("got %d creates and %d starts", creates, starts)
+	}
+}

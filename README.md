@@ -1,0 +1,67 @@
+# minic
+
+minic runs Compose projects with a Go CLI and rootless Podman. On Apple Silicon Macs it starts a dedicated Linux guest on demand. On Linux it runs containers directly. The CLI exits after each command. Data in named volumes survives container replacement, project shutdown, and VM restarts.
+
+## Install and run
+
+Build with Go 1.25 or later. Install Podman separately. On Apple Silicon, use a Podman release with the Apple Virtualization provider and support for `podman machine start --update-connection=false`.
+
+```sh
+brew install podman
+go build -o minic .
+./minic -f examples/postgres/compose.yaml doctor
+./minic -f examples/postgres/compose.yaml up
+./minic -f examples/postgres/compose.yaml ps
+```
+
+Open [Adminer](http://127.0.0.1:18080/) and select PostgreSQL. Enter `db` as the server and `minic` as the database and username. The local demo password is `minic-local-demo`. The database is reachable on the project network and has no published port.
+
+```sh
+./minic -f examples/postgres/compose.yaml logs db
+./minic -f examples/postgres/compose.yaml down
+./minic vm stop
+```
+
+The first `up` downloads the VM and images. After those downloads, cached projects can start offline. The VM remains available to other projects until you stop it. The default VM has 2 vCPUs and 2048 MiB of RAM. To choose different resources, run `./minic vm start --cpus 2 --memory 1024` before the first `up`. `vm status` shows the state. `vm stop` checks for running rootless containers and accepts `--force` when you intend to stop them with the VM. Keep Podman’s machine named `minic` for this tool.
+
+If Podman reports a successful VM start but minic cannot reach the guest, check `podman machine inspect minic` and `podman --connection minic version`. A fresh guest can fail in Fedora CoreOS initialization on Apple Silicon. [Upstream Podman issue](https://github.com/podman-container-tools/podman/issues/28439)
+
+## Compose support
+
+Use one `compose.yaml` or pass `-f PATH` before the command. The canonical file path determines the project ID and scopes containers, the network, and volumes. Keep the path stable to reuse existing data. Moving a file creates a separate project identity.
+
+| Field | Supported behavior |
+| --- | --- |
+| `image` | Prebuilt image, preferably fully qualified and pinned to a digest. Missing images are pulled. Cached images are reused. To refresh a tag, pull it with Podman before running `up`. |
+| `command`, `environment` | Nonempty string or list command overrides, and Compose environment syntax. Shell environment takes precedence over the Compose directory’s `.env`. |
+| `ports` | Fixed short-form host and container port, TCP or UDP. The default host address is `127.0.0.1`. |
+| `volumes` | Declared named volumes in short-form mounts, optionally read-only. `down` keeps their contents. |
+| `mem_limit` | Container memory limit via Podman and cgroup v2. |
+| `healthcheck` | Exec or shell test, disable, intervals, timeout, retries, and start period. Include a test when overriding health settings. Start interval requires a backend offering the corresponding flag. |
+| `depends_on` | Start order and `service_healthy` with a two-minute wait. |
+
+Unsupported Compose keys fail before `up` starts the VM. Image builds, host binds, custom networks, profiles, multiple files, and Compose secrets are outside this subset. An interrupted `up` can be rerun. `logs` prints the latest 200 lines per service. If a project update fails, inspect its logs and rerun `up` after correcting the cause.
+
+## Linux hosting
+
+Install rootless Podman on a cgroup v2 host and verify the deployment account has subordinate UID and GID assignments. Use a Podman version with Quadlet and `Notify=healthy` support for deployment. As an administrator, enable lingering for a dedicated account with `loginctl enable-linger ACCOUNT`. SSH in as that account and run `minic -f /stable/path/compose.yaml doctor`, then `minic -f /stable/path/compose.yaml deploy`. If you trialed the project with `up`, run `down` before the first deploy.
+
+`deploy` installs user Quadlet files under `~/.config/containers/systemd/PROJECT_ID/`, reloads the user manager, and starts the services. Redeploying may interrupt traffic. To remove a deployment, run `down` with the same project file. Put a production web application behind your host’s HTTPS reverse proxy and point it at the app’s loopback port. Keep the database on the project network and set fresh credentials before initializing a production volume. The included Adminer project is a local acceptance-test workload.
+
+Run `minic ps` to find services and use `podman ps` to look up the database container name. Store backups on a separate disk or host and verify a restore into a fresh volume. For the sample, use the following commands after replacing the container names with the actual names. Stop app writes to the destination during restoration.
+
+```sh
+umask 077
+podman exec SOURCE_DB_CONTAINER pg_dump -U minic -d minic -Fc > /separate-backups/minic.dump
+podman exec -i FRESH_DB_CONTAINER pg_restore --exit-on-error -U minic -d minic < /separate-backups/minic.dump
+```
+
+## Test, measure, and release
+
+[Development benchmarks](BENCHMARKS.md) record the initial 1 GiB measurements and test conditions.
+
+- Run `go test -race ./...` and `go vet ./...`. With rootless Podman available, run `go build -o minic .` and `scripts/integration.sh`. On a dedicated Mac test VM, set `TEST_VM_RESTART=1` to test live-container refusal, VM restart, and volume persistence.
+- Run `scripts/benchmark.sh minic cached OUT_DIR` on a dedicated test machine. Repeat for `podman` and `docker` with the same workload and runtime resource limits. The Podman baseline runs the same services using direct Podman commands. Run `cold` in a clean runtime with no workload images pulled. On Mac, start the guest first to compare container startup and record the VM boot separately. The script captures time to HTTP readiness, host memory samples and process snapshots, and Podman guest snapshots. Docker Desktop guest memory needs a separate measurement.
+- For release, run the Mac and Linux integration checks and cold and cached comparisons. On a dedicated 1 GiB Linux VM, run `scripts/deploy-test.sh prepare ~/minic-test`, reboot, then run `scripts/deploy-test.sh verify ~/minic-test`. Publish the raw benchmark results with OS and engine versions. Use `GPG_KEY_ID=KEY scripts/release.sh v0.1.0` to package the Apple Silicon and Linux binaries and sign the checksums. Verify `SHA256SUMS.asc` with the release public key and then run `shasum -a 256 -c SHA256SUMS`.
+
+Apache License 2.0.

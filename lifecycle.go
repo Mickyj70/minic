@@ -1,0 +1,269 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"net"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/compose-spec/compose-go/v2/types"
+)
+
+func publish(port types.ServicePortConfig) string {
+	host := port.HostIP
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	return net.JoinHostPort(host, port.Published) + ":" + strconv.Itoa(int(port.Target)) + "/" + port.Protocol
+}
+
+func serviceOptions(p *project, s types.ServiceConfig) []string {
+	var args []string
+	for _, key := range sortedKeys(s.Environment) {
+		if value := s.Environment[key]; value != nil {
+			args = append(args, "--env", key+"="+*value)
+		} else {
+			args = append(args, "--unsetenv", key)
+		}
+	}
+	for _, port := range s.Ports {
+		args = append(args, "--publish", publish(port))
+	}
+	for _, v := range s.Volumes {
+		mount := p.volume(v.Source) + ":" + v.Target
+		if v.ReadOnly {
+			mount += ":ro"
+		}
+		args = append(args, "--volume", mount)
+	}
+	if s.MemLimit > 0 {
+		args = append(args, "--memory", strconv.FormatInt(int64(s.MemLimit), 10))
+	}
+	if h := s.HealthCheck; h != nil {
+		if h.Disable || h.Test[0] == "NONE" {
+			return append(args, "--no-healthcheck")
+		}
+		command := []string(h.Test[1:])
+		if h.Test[0] == "CMD-SHELL" {
+			command = []string{"/bin/sh", "-c", h.Test[1]}
+		}
+		test, _ := json.Marshal(command)
+		args = append(args, "--health-cmd", string(test))
+		for _, entry := range []struct {
+			flag     string
+			duration *types.Duration
+		}{
+			{"--health-interval", h.Interval}, {"--health-timeout", h.Timeout}, {"--health-start-period", h.StartPeriod}, {"--health-start-interval", h.StartInterval},
+		} {
+			if entry.duration != nil {
+				args = append(args, entry.flag, time.Duration(*entry.duration).String())
+			}
+		}
+		if h.Retries != nil {
+			args = append(args, "--health-retries", strconv.FormatUint(*h.Retries, 10))
+		}
+	}
+	return args
+}
+
+type container struct {
+	Names         []string
+	Labels        map[string]string
+	State, Status string
+}
+
+func (b backend) containers(ctx context.Context, p *project) ([]container, error) {
+	out, err := b.run(ctx, "ps", "--all", "--filter", "label="+owner+"="+p.id, "--format", "json")
+	if err != nil {
+		return nil, err
+	}
+	var result []container
+	if err := json.Unmarshal([]byte(out), &result); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func (b backend) ensureResource(ctx context.Context, p *project, kind, name string) error {
+	exists, err := b.owned(ctx, kind, name, p.id)
+	if err != nil || exists {
+		return err
+	}
+	_, err = b.run(ctx, kind, "create", "--label", owner+"="+p.id, name)
+	return err
+}
+
+func (b backend) image(ctx context.Context, image string) (string, error) {
+	exists, err := b.exists(ctx, "image", image)
+	if err != nil {
+		return "", err
+	}
+	if !exists {
+		if _, err := b.run(ctx, "pull", image); err != nil {
+			return "", err
+		}
+	}
+	return b.run(ctx, "image", "inspect", "--format", "{{.Id}}", image)
+}
+
+func (b backend) waitHealthy(ctx context.Context, name string) error {
+	waitCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		out, err := b.run(waitCtx, "container", "inspect", "--format", "{{.State.Running}} {{.State.Health.Status}}", name)
+		if err != nil {
+			return err
+		}
+		if out == "true healthy" {
+			return nil
+		}
+		if !strings.HasPrefix(out, "true ") && out != "true" {
+			return fmt.Errorf("%s stopped before becoming healthy", name)
+		}
+		if out == "true" || out == "true <no value>" || out == "true unhealthy" {
+			return fmt.Errorf("%s has no passing health check (%s)", name, out)
+		}
+		select {
+		case <-waitCtx.Done():
+			return fmt.Errorf("health check for %s: %w", name, waitCtx.Err())
+		case <-ticker.C:
+		}
+	}
+}
+
+func (b backend) removeContainer(ctx context.Context, name string) error {
+	if _, err := b.run(ctx, "stop", "--ignore", name); err != nil {
+		return err
+	}
+	_, err := b.run(ctx, "rm", "--ignore", name)
+	return err
+}
+
+func (b backend) up(ctx context.Context, p *project) error {
+	images := map[string]string{}
+	hashes := map[string]string{}
+	for _, name := range p.order {
+		s := p.Services[name]
+		if imageID := images[s.Image]; imageID == "" {
+			id, err := b.image(ctx, s.Image)
+			if err != nil {
+				return fmt.Errorf("service %s image: %w", name, err)
+			}
+			images[s.Image] = id
+		}
+		encoded, err := json.Marshal([]any{s, images[s.Image]})
+		if err != nil {
+			return err
+		}
+		hashes[name] = fmt.Sprintf("%x", sha256.Sum256(encoded))
+		if _, err := b.owned(ctx, "container", p.container(name), p.id); err != nil {
+			return fmt.Errorf("service %s: %w", name, err)
+		}
+	}
+	if err := b.ensureResource(ctx, p, "network", p.network()); err != nil {
+		return err
+	}
+	for _, name := range sortedKeys(p.Volumes) {
+		if err := b.ensureResource(ctx, p, "volume", p.volume(name)); err != nil {
+			return err
+		}
+	}
+	current, err := b.containers(ctx, p)
+	if err != nil {
+		return err
+	}
+	// Remove obsolete containers in advance so a port can move between services.
+	for _, c := range current {
+		name := c.Labels[serviceLabel]
+		if len(c.Names) == 0 || p.container(name) != c.Names[0] {
+			return fmt.Errorf("unexpected container for service %q", name)
+		}
+		if hashes[name] != c.Labels[hashLabel] || hashes[name] == "" {
+			if err := b.removeContainer(ctx, c.Names[0]); err != nil {
+				return fmt.Errorf("replace service %s: %w", name, err)
+			}
+		}
+	}
+	for _, name := range p.order {
+		if err := b.startService(ctx, p, name, images[p.Services[name].Image], hashes[name]); err != nil {
+			return fmt.Errorf("service %s: %w", name, err)
+		}
+	}
+	return nil
+}
+
+func (b backend) startService(ctx context.Context, p *project, name, imageID, hash string) error {
+	service := p.Services[name]
+	for _, dep := range sortedKeys(service.DependsOn) {
+		if service.DependsOn[dep].Condition == "service_healthy" {
+			if err := b.waitHealthy(ctx, p.container(dep)); err != nil {
+				return err
+			}
+		}
+	}
+	cname := p.container(name)
+	exists, err := b.owned(ctx, "container", cname, p.id)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		args := []string{"create", "--pull=never", "--name", cname, "--network", p.network(), "--network-alias", name,
+			"--label", owner + "=" + p.id, "--label", serviceLabel + "=" + name, "--label", hashLabel + "=" + hash}
+		args = append(args, serviceOptions(p, service)...)
+		args = append(args, imageID)
+		args = append(args, service.Command...)
+		if _, err := b.run(ctx, args...); err != nil {
+			return err
+		}
+	}
+	running, err := b.run(ctx, "container", "inspect", "--format", "{{.State.Running}}", cname)
+	if err != nil || running == "true" {
+		return err
+	}
+	_, err = b.run(ctx, "start", cname)
+	return err
+}
+
+func (b backend) down(ctx context.Context, p *project) error {
+	current, err := b.containers(ctx, p)
+	if err != nil {
+		return err
+	}
+	order := slices.Clone(p.order)
+	slices.Reverse(order)
+	for _, name := range order {
+		for _, c := range current {
+			if c.Labels[serviceLabel] == name {
+				if len(c.Names) != 1 || c.Names[0] != p.container(name) {
+					return fmt.Errorf("unexpected container for service %q", name)
+				}
+				if err := b.removeContainer(ctx, c.Names[0]); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	for _, c := range current {
+		if _, defined := p.Services[c.Labels[serviceLabel]]; !defined && len(c.Names) > 0 {
+			if c.Names[0] != p.container(c.Labels[serviceLabel]) {
+				return fmt.Errorf("unexpected container %q", c.Names[0])
+			}
+			if err := b.removeContainer(ctx, c.Names[0]); err != nil {
+				return err
+			}
+		}
+	}
+	exists, err := b.owned(ctx, "network", p.network(), p.id)
+	if !exists || err != nil {
+		return err
+	}
+	_, err = b.run(ctx, "network", "rm", p.network())
+	return err
+}

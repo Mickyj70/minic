@@ -1,0 +1,27 @@
+services:
+  db:
+    image: docker.io/library/postgres:17-alpine
+    environment:
+      POSTGRES_DB: minic
+      POSTGRES_USER: minic
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-minic-local-demo}
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    mem_limit: 192m
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "minic", "-d", "minic"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+  web:
+    image: docker.io/library/adminer:5
+    environment:
+      ADMINER_DEFAULT_SERVER: db
+    ports:
+      - "${APP_PORT:-18080}:8080"
+    depends_on:
+      db:
+        condition: service_healthy
+    mem_limit: 96m
+volumes:
+  db-data:
