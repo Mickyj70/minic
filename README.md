@@ -89,6 +89,13 @@ podman exec SOURCE_DB_CONTAINER pg_dump -U minic -d minic -Fc > /separate-backup
 podman exec -i FRESH_DB_CONTAINER pg_restore --exit-on-error -U minic -d minic < /separate-backups/minic.dump
 ```
 
+## Maintainer release workflow
+
+1. Merge the changes and push a version tag such as `v0.1.0` from the tested commit. The Release workflow builds all three archives, checks their hashes, and creates a GitHub draft.
+2. Review the draft and publish the release. Download its `SHA256SUMS` and verify the macOS archive.
+3. Generate the Mac formula with `scripts/homebrew-formula.sh v0.1.0 SHA256SUMS` and update `Formula/minic.rb` in the `Mickyj70/homebrew-minic` tap. Review the URL and checksum before publishing the formula.
+4. Test the installed binary with `brew test Mickyj70/minic/minic` and copy the sample from `$(brew --prefix minic)/share/minic/examples/postgres/compose.yaml` to a stable project directory before running it. The copied file keeps its project identity when Homebrew upgrades minic.
+
 ## Test, measure, and release
 
 [Development benchmarks](BENCHMARKS.md) record the initial 1 GiB measurements and test conditions.
