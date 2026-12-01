@@ -2,7 +2,18 @@
 
 minic runs Compose projects with a Go CLI and rootless Podman. On Apple Silicon Macs it starts a dedicated Linux guest on demand. On Linux it runs containers directly. The CLI exits after each command. Data in named volumes survives container replacement, project shutdown, and VM restarts.
 
-## Install and run
+## Install on Apple Silicon with Homebrew
+
+```sh
+brew tap Mickyj70/minic
+brew trust --formula Mickyj70/minic/minic
+brew install Mickyj70/minic/minic
+minic --version
+```
+
+Homebrew installs Podman as a dependency. The [tap quickstart](https://github.com/Mickyj70/homebrew-minic#run-the-sample) shows how to run the bundled PostgreSQL example from a stable project directory. Linux binaries are available from [GitHub Releases](https://github.com/Mickyj70/minic/releases).
+
+## Build from source and run
 
 Build with Go 1.25 or later. Install Podman separately. On Apple Silicon, use a Podman release with the Apple Virtualization provider and support for `podman machine start --update-connection=false`.
 
