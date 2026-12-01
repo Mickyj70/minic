@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -37,11 +36,20 @@ func TestSample(t *testing.T) {
 	if got := strings.Join(db, " "); !strings.Contains(got, `--health-cmd ["pg_isready",`) || !strings.Contains(got, "--memory 201326592") {
 		t.Fatal(got)
 	}
-	units := unitFiles(p, map[string]string{
+	units := unitFiles(p, "/tmp/quadlet", map[string]string{
 		p.Services["db"].Image:  "sha256:db",
 		p.Services["web"].Image: "sha256:web",
 	})
 	if !strings.Contains(units[p.container("db")+".container"], "Notify=healthy\n") {
+		t.Fatal(units)
+	}
+	if !strings.Contains(units[p.container("db")+".container"], "EnvironmentFile=/tmp/quadlet/"+p.container("db")+".env\n") {
+		t.Fatal(units)
+	}
+	if strings.Contains(units[p.container("db")+".container"], "minic-local-demo") {
+		t.Fatal("secret leaked into .container file")
+	}
+	if !strings.Contains(units[p.container("db")+".env"], "POSTGRES_PASSWORD=minic-local-demo\n") {
 		t.Fatal(units)
 	}
 	if !strings.Contains(units[p.container("web")+".container"], "After="+p.container("db")+".service") {
@@ -113,45 +121,34 @@ func TestResumeAfterInterruptedStart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	notFound := exec.Command("false").Run()
-	creates, starts, runningChecks := 0, 0, 0
+	runs, starts := 0, 0
 	b := backend{execute: func(_ context.Context, args ...string) (string, error) {
 		switch args[1] {
-		case "container":
-			switch args[2] {
-			case "exists":
-				if creates == 0 {
-					return "", notFound
-				}
-				return "", nil
-			case "inspect":
-				if strings.Contains(args[4], owner) {
-					return p.id, nil
-				}
-				runningChecks++
-				return "false", nil
-			}
-		case "create":
-			creates++
-			return "", nil
+		case "run":
+			runs++
+			return "", context.Canceled
 		case "start":
 			starts++
-			if starts == 1 {
-				return "", context.Canceled
-			}
 			return "", nil
 		}
 		t.Fatalf("unexpected backend arguments: %v", args)
 		return "", nil
 	}}
-	err = b.startService(t.Context(), p, "app", "sha256:test", "hash")
+	err = b.startService(t.Context(), p, "app", "sha256:test", "hash", map[string]container{})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("wanted canceled first start, got %v", err)
 	}
-	if err := b.startService(t.Context(), p, "app", "sha256:test", "hash"); err != nil {
+	existing := map[string]container{
+		"app": {
+			Names:  []string{p.container("app")},
+			Labels: map[string]string{owner: p.id, serviceLabel: "app", hashLabel: "hash"},
+			State:  "created",
+		},
+	}
+	if err := b.startService(t.Context(), p, "app", "sha256:test", "hash", existing); err != nil {
 		t.Fatal(err)
 	}
-	if creates != 1 || starts != 2 || runningChecks != 1 {
-		t.Fatalf("got %d creates, %d starts, and %d running checks", creates, starts, runningChecks)
+	if runs != 1 || starts != 1 {
+		t.Fatalf("got %d runs and %d starts", runs, starts)
 	}
 }

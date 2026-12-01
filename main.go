@@ -9,30 +9,49 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
+	"text/tabwriter"
 	"time"
 )
 
-const usage = "usage: minic [-f compose.yaml] [--timing] {doctor|up|down|ps|logs [service]|deploy|vm start|vm stop|vm status}"
+var version = "dev"
+
+const usage = "usage: minic [-f compose.yaml] [--timing] {doctor|up|down|ps|logs [--tail N] [service]|deploy|vm start|vm stop|vm status|version}"
 
 func run(ctx context.Context, b backend, args []string, out io.Writer) error {
 	flags := flag.NewFlagSet("minic", flag.ContinueOnError)
 	flags.SetOutput(out)
 	flags.Usage = func() { fmt.Fprintln(out, usage) }
-	file := flags.String("f", "compose.yaml", "Compose file")
-	showTiming := flags.Bool("timing", false, "report startup timings for up")
+	file := "compose.yaml"
+	showTiming := false
+	showVersion := false
+	flags.StringVar(&file, "f", file, "Compose file")
+	flags.BoolVar(&showTiming, "timing", false, "report startup timings for up")
+	flags.BoolVar(&showVersion, "version", false, "print minic version")
 	if err := flags.Parse(args); err != nil {
 		return err
+	}
+	if showVersion {
+		fmt.Fprintf(out, "minic %s\n", version)
+		return nil
 	}
 	args = flags.Args()
 	if len(args) == 0 {
 		return errors.New(usage)
 	}
-	if *showTiming && args[0] != "up" {
-		return errors.New("--timing applies to up")
+	if args[0] == "version" {
+		if len(args) > 1 {
+			return errors.New(usage)
+		}
+		fmt.Fprintf(out, "minic %s\n", version)
+		return nil
 	}
 	if args[0] == "vm" {
+		if showTiming {
+			return errors.New("--timing applies to up")
+		}
 		return runVM(ctx, b, args[1:], out)
 	}
 	command := args[0]
@@ -41,13 +60,34 @@ func run(ctx context.Context, b backend, args []string, out io.Writer) error {
 	default:
 		return errors.New(usage)
 	}
-	if (command == "logs" && len(args) > 2) || (command != "logs" && len(args) > 1) {
+	subFlags := flag.NewFlagSet("minic "+command, flag.ContinueOnError)
+	subFlags.SetOutput(out)
+	subFlags.Usage = func() { fmt.Fprintln(out, usage) }
+	subFlags.StringVar(&file, "f", file, "Compose file")
+	tailLines := 200
+	if command == "up" {
+		subFlags.BoolVar(&showTiming, "timing", showTiming, "report startup timings for up")
+	}
+	if command == "logs" {
+		subFlags.IntVar(&tailLines, "tail", tailLines, "number of lines to show from the end of logs")
+	}
+	if err := subFlags.Parse(args[1:]); err != nil {
+		return err
+	}
+	subArgs := subFlags.Args()
+	if showTiming && command != "up" {
+		return errors.New("--timing applies to up")
+	}
+	if command == "logs" && tailLines < 1 {
+		return errors.New("--tail must be at least 1")
+	}
+	if (command == "logs" && len(subArgs) > 1) || (command != "logs" && len(subArgs) > 0) {
 		return errors.New(usage)
 	}
 	if command == "deploy" && b.mac {
 		return errors.New("deploy is available on Linux")
 	}
-	if *showTiming {
+	if showTiming {
 		timing := &startupTiming{started: time.Now()}
 		b.timing = timing
 		execute := b.execute
@@ -61,7 +101,7 @@ func run(ctx context.Context, b backend, args []string, out io.Writer) error {
 		defer timing.report(out)
 	}
 	parseStarted := time.Now()
-	p, err := loadProject(ctx, *file)
+	p, err := loadProject(ctx, file)
 	if b.timing != nil {
 		b.timing.config = time.Since(parseStarted)
 	}
@@ -89,9 +129,9 @@ func run(ctx context.Context, b backend, args []string, out io.Writer) error {
 		fmt.Fprintf(out, "Project %s and Podman prerequisites checked.\n", p.id)
 		return nil
 	}
-	if command == "logs" && len(args) == 2 {
-		if _, ok := p.Services[args[1]]; !ok {
-			return fmt.Errorf("unknown service %q", args[1])
+	if command == "logs" && len(subArgs) == 1 {
+		if _, ok := p.Services[subArgs[0]]; !ok {
+			return fmt.Errorf("unknown service %q", subArgs[0])
 		}
 	}
 	if b.mac {
@@ -138,7 +178,7 @@ func run(ctx context.Context, b backend, args []string, out io.Writer) error {
 		return err
 	}
 	defer release()
-	return runProject(ctx, b, p, command, args[1:], out)
+	return runProject(ctx, b, p, command, subArgs, tailLines, out)
 }
 
 type startupTiming struct {
@@ -153,7 +193,7 @@ func (t *startupTiming) report(out io.Writer) {
 		t.calls, t.podman.Round(time.Millisecond), t.health.Round(time.Millisecond))
 }
 
-func runProject(ctx context.Context, b backend, p *project, command string, args []string, out io.Writer) error {
+func runProject(ctx context.Context, b backend, p *project, command string, args []string, tailLines int, out io.Writer) error {
 	switch command {
 	case "up":
 		if err := ensureInteractive(b, p); err != nil {
@@ -175,10 +215,12 @@ func runProject(ctx context.Context, b backend, p *project, command string, args
 		if err != nil {
 			return err
 		}
-		fmt.Fprintln(out, "SERVICE\tSTATUS")
+		w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+		fmt.Fprintln(w, "SERVICE\tSTATUS")
 		for _, row := range rows {
-			fmt.Fprintf(out, "%s\t%s\n", row.Labels[serviceLabel], row.Status)
+			fmt.Fprintf(w, "%s\t%s\n", row.Labels[serviceLabel], row.Status)
 		}
+		return w.Flush()
 	case "logs":
 		rows, err := b.containers(ctx, p)
 		if err != nil {
@@ -190,7 +232,7 @@ func runProject(ctx context.Context, b backend, p *project, command string, args
 			if len(row.Names) == 0 || (len(args) > 0 && args[0] != name) {
 				continue
 			}
-			logs, err := b.run(ctx, "logs", "--tail", "200", row.Names[0])
+			logs, err := b.run(ctx, "logs", "--tail", strconv.Itoa(tailLines), row.Names[0])
 			if err != nil {
 				return err
 			}
