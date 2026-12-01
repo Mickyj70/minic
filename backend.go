@@ -119,7 +119,7 @@ type machineInfo struct {
 func (b backend) machineInfo(ctx context.Context) (machineInfo, error) {
 	out, err := b.execute(ctx, "machine", "inspect", machine)
 	if err != nil {
-		if isNotFound(err) {
+		if isNotFound(err, "machine") {
 			return machineInfo{}, nil
 		}
 		return machineInfo{}, err
@@ -201,18 +201,29 @@ func (b backend) checkEngine(ctx context.Context) error {
 	return nil
 }
 
-func isNotFound(err error) bool {
-	if err == nil {
+func isNotFound(err error, kind string) bool {
+	if err == nil || errors.Is(err, exec.ErrNotFound) {
 		return false
 	}
-	msg := strings.ToLower(err.Error())
-	for _, token := range []string{"does not exist", "no such ", "not found", "image not known"} {
-		if strings.Contains(msg, token) {
-			return true
-		}
+	message := strings.ToLower(strings.TrimSpace(err.Error()))
+	if i := strings.LastIndex(message, "error: "); i >= 0 {
+		message = message[i+len("error: "):]
 	}
-	var exit *exec.ExitError
-	return errors.As(err, &exit) && exit.ExitCode() == 1
+	missingObject := "no such " + kind
+	if message == missingObject || strings.HasPrefix(message, missingObject+" ") {
+		return kind != "machine"
+	}
+	switch kind {
+	case "machine":
+		return strings.HasSuffix(message, "vm does not exist")
+	case "image":
+		return strings.HasSuffix(message, "image not known")
+	case "container":
+		return strings.HasPrefix(message, "no container with name or id ")
+	case "network":
+		return strings.HasSuffix(message, "network not found")
+	}
+	return false
 }
 
 func (b backend) owned(ctx context.Context, kind, name, id string) (bool, error) {
@@ -222,7 +233,7 @@ func (b backend) owned(ctx context.Context, kind, name, id string) (bool, error)
 	}
 	out, err := b.run(ctx, kind, "inspect", "--format", format, name)
 	if err != nil {
-		if isNotFound(err) {
+		if isNotFound(err, kind) {
 			return false, nil
 		}
 		return false, err

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
 
 func quadletDir(p *project) (string, error) {
@@ -193,9 +195,13 @@ func deploy(ctx context.Context, b backend, p *project, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	running := map[string]bool{}
 	for _, c := range current {
 		if len(c.Names) != 1 || !previous[c.Names[0]] || c.Labels[hashLabel] != "" {
 			return fmt.Errorf("interactive containers exist; run minic down before the first deploy")
+		}
+		if strings.EqualFold(c.State, "running") {
+			running[c.Names[0]] = true
 		}
 	}
 	images := map[string]string{}
@@ -235,54 +241,82 @@ func deploy(ctx context.Context, b backend, p *project, out io.Writer) error {
 			return err
 		}
 	}
-	if err := stopUnits(ctx, previous, true); err != nil {
-		return err
-	}
-	// Keep the previous generation available until systemd has started the new one.
-	backup := stage + "-previous"
-	if previous != nil {
-		if err := os.Rename(dir, backup); err != nil {
-			return err
-		}
-	}
-	if err := os.Rename(stage, dir); err != nil {
-		if previous != nil {
-			if restoreErr := os.Rename(backup, dir); restoreErr != nil {
-				return fmt.Errorf("install: %w; recover old units from %s: %v", err, backup, restoreErr)
-			}
-		}
-		return err
-	}
-	if err := runSystemctl(ctx, "daemon-reload"); err != nil {
-		if previous != nil {
-			if rmErr := os.RemoveAll(dir); rmErr == nil {
-				if restoreErr := os.Rename(backup, dir); restoreErr == nil {
-					_ = runSystemctl(ctx, "daemon-reload")
-					return fmt.Errorf("%w; restored previous Quadlet files", err)
-				}
-			}
-		}
-		return deployError(err, backup, previous != nil)
-	}
-	args := []string{"start"}
+	next := make(map[string]bool, len(p.order))
 	for _, name := range p.order {
-		args = append(args, p.container(name)+".service")
+		next[p.container(name)] = true
 	}
-	if err := runSystemctl(ctx, args...); err != nil {
-		return deployError(err, backup, previous != nil)
-	}
-	if previous != nil {
-		if err := os.RemoveAll(backup); err != nil {
-			return err
-		}
+	if err := activateQuadlets(ctx, dir, stage, previous, running, next); err != nil {
+		return err
 	}
 	fmt.Fprintf(out, "Project %s deployed.\n", p.id)
 	return nil
 }
 
-func deployError(err error, backup string, hasBackup bool) error {
-	if hasBackup {
-		return fmt.Errorf("%w; previous Quadlet files are saved in %s", err, backup)
+func startUnits(ctx context.Context, units map[string]bool) error {
+	if len(units) == 0 {
+		return nil
 	}
-	return err
+	args := []string{"start"}
+	for _, name := range sortedKeys(units) {
+		args = append(args, name+".service")
+	}
+	return runSystemctl(ctx, args...)
+}
+
+// The previous generation stays outside the Quadlet search path until the replacement starts.
+func activateQuadlets(ctx context.Context, dir, stage string, previous, running, next map[string]bool) error {
+	backup := stage + "-previous"
+	recoverDeployment := func(cause error, hadBackup, installed, attemptedStart bool) error {
+		recovery, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Minute)
+		defer cancel()
+		if attemptedStart {
+			if err := stopUnits(recovery, next, true); err != nil {
+				return errors.Join(cause, fmt.Errorf("stop replacement units (previous files, if any, at %s): %w", backup, err))
+			}
+		}
+		if installed {
+			if err := os.Rename(dir, stage); err != nil {
+				return errors.Join(cause, fmt.Errorf("move failed generation aside (previous files, if any, at %s): %w", backup, err))
+			}
+		}
+		if hadBackup {
+			if err := os.Rename(backup, dir); err != nil {
+				return errors.Join(cause, fmt.Errorf("restore previous Quadlet files from %s: %w", backup, err))
+			}
+		}
+		if installed {
+			if err := runSystemctl(recovery, "daemon-reload"); err != nil {
+				return errors.Join(cause, fmt.Errorf("reload after rollback: %w", err))
+			}
+		}
+		if err := startUnits(recovery, running); err != nil {
+			return errors.Join(cause, fmt.Errorf("restart previous services: %w", err))
+		}
+		if previous != nil {
+			return fmt.Errorf("%w; restored previous deployment", cause)
+		}
+		return cause
+	}
+
+	if err := stopUnits(ctx, previous, true); err != nil {
+		return recoverDeployment(err, false, false, false)
+	}
+	if previous != nil {
+		if err := os.Rename(dir, backup); err != nil {
+			return recoverDeployment(err, false, false, false)
+		}
+	}
+	if err := os.Rename(stage, dir); err != nil {
+		return recoverDeployment(err, previous != nil, false, false)
+	}
+	if err := runSystemctl(ctx, "daemon-reload"); err != nil {
+		return recoverDeployment(err, previous != nil, true, false)
+	}
+	if err := startUnits(ctx, next); err != nil {
+		return recoverDeployment(err, previous != nil, true, true)
+	}
+	if previous != nil {
+		return os.RemoveAll(backup)
+	}
+	return nil
 }

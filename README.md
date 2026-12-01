@@ -66,7 +66,7 @@ Use one `compose.yaml` or pass `-f PATH` before the command. The canonical file 
 | Field | Supported behavior |
 | --- | --- |
 | `image` | Prebuilt image, preferably fully qualified and pinned to a digest. Missing images are pulled. Cached images are reused. To refresh a tag, pull it with Podman before running `up`. |
-| `command`, `environment` | Nonempty string or list command overrides, and Compose environment syntax. Shell environment takes precedence over the Compose directory’s `.env`. |
+| `command`, `environment` | Nonempty string or list command overrides, and single-line Compose environment values. Multiline values and NUL bytes are rejected during validation. Shell environment takes precedence over the Compose directory’s `.env`. |
 | `ports` | Fixed short-form host and container port, TCP or UDP. The default host address is `127.0.0.1`. |
 | `volumes` | Declared named volumes in short-form mounts, optionally read-only. `down` keeps their contents. |
 | `mem_limit` | Container memory limit via Podman and cgroup v2. |

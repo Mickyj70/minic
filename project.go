@@ -129,6 +129,12 @@ func loadProject(ctx context.Context, path string) (*project, error) {
 		if !component.MatchString(name) || service.Image == "" || strings.HasPrefix(service.Image, "-") {
 			return nil, fmt.Errorf("service %q must have a valid name and image", name)
 		}
+		for _, key := range sortedKeys(service.Environment) {
+			value := service.Environment[key]
+			if value != nil && strings.ContainsAny(*value, "\r\n\x00") {
+				return nil, fmt.Errorf("service %s: environment variable %s must be a single line without NUL bytes", name, key)
+			}
+		}
 		if service.Command != nil && len(service.Command) == 0 {
 			return nil, fmt.Errorf("service %s: empty command override is unsupported", name)
 		}

@@ -30,8 +30,6 @@ func serviceEnvFile(s types.ServiceConfig) (string, []string) {
 		value := s.Environment[key]
 		if value == nil {
 			fallback = append(fallback, "--unsetenv", key)
-		} else if strings.ContainsAny(*value, "\r\n") {
-			fallback = append(fallback, "--env", key+"="+*value)
 		} else {
 			buf.WriteString(key)
 			buf.WriteByte('=')
@@ -136,7 +134,7 @@ func (b backend) image(ctx context.Context, image string) (string, error) {
 	if err == nil {
 		return id, nil
 	}
-	if !isNotFound(err) {
+	if !isNotFound(err, "image") {
 		return "", err
 	}
 	if _, err := b.run(ctx, "pull", image); err != nil {

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -121,7 +122,6 @@ func TestServiceEnvFileAndSystemdArgs(t *testing.T) {
     environment:
       SECRET: "p@ss%$$word café"
       UNSET_ME:
-      MULTILINE: "line1\nline2"
     healthcheck:
       disable: true
 `)
@@ -134,7 +134,7 @@ func TestServiceEnvFileAndSystemdArgs(t *testing.T) {
 		t.Fatalf("unexpected env file content: %q", content)
 	}
 	fb := strings.Join(fallback, " ")
-	if !strings.Contains(fb, "--unsetenv UNSET_ME") || !strings.Contains(fb, "--env MULTILINE=line1\nline2") {
+	if !strings.Contains(fb, "--unsetenv UNSET_ME") {
 		t.Fatalf("unexpected fallback args: %v", fallback)
 	}
 	opts := serviceOptions(p, p.Services["app"])
@@ -267,7 +267,7 @@ volumes:
 			return "", nil
 		case "container":
 			if cmd[1] == "inspect" {
-				return "", errors.New("podman container: exit status 125: Error: no such container")
+				return "", fmt.Errorf("podman container: exit status 125: Error: no such container %q", cmd[len(cmd)-1])
 			}
 		case "network":
 			if cmd[1] == "inspect" {
@@ -567,4 +567,89 @@ func TestCLICommandsAndFlags(t *testing.T) {
 			t.Fatal("expected machine stop to be called")
 		}
 	})
+}
+
+func TestEnvironmentValidationPrecedesPodman(t *testing.T) {
+	for _, value := range []string{`"line1\nline2"`, `"line1\rline2"`, `"line1\0line2"`} {
+		path := fixture(t, "services:\n  app:\n    image: app:1\n    environment:\n      SECRET: "+value+"\n")
+		engine := backend{execute: func(context.Context, ...string) (string, error) {
+			t.Fatal("invalid environment reached Podman")
+			return "", nil
+		}}
+		for _, command := range []string{"up", "deploy"} {
+			err := run(t.Context(), engine, []string{"-f", path, command}, &bytes.Buffer{})
+			if err == nil || !strings.Contains(err.Error(), "variable SECRET must be a single line") || strings.Contains(err.Error(), "line1") {
+				t.Fatalf("%s: unexpected validation error: %v", command, err)
+			}
+		}
+	}
+}
+
+func TestInspectPreservesOperationalErrors(t *testing.T) {
+	for _, failure := range []error{
+		&exec.Error{Name: "podman", Err: exec.ErrNotFound},
+		errors.New("dial unix /some/socket: no such file or directory"),
+		errors.New("connection profile not found"),
+		exec.Command("false").Run(),
+	} {
+		b := backend{execute: func(context.Context, ...string) (string, error) { return "", failure }}
+		if _, err := b.machineInfo(t.Context()); !errors.Is(err, failure) {
+			t.Fatalf("machine info: got %v, want %v", err, failure)
+		}
+		if _, err := b.owned(t.Context(), "network", "example", "example"); !errors.Is(err, failure) {
+			t.Fatalf("ownership check: got %v, want %v", err, failure)
+		}
+	}
+}
+
+func TestActivateQuadletsRollsBack(t *testing.T) {
+	for _, failure := range []string{"daemon-reload", "start"} {
+		t.Run(failure, func(t *testing.T) {
+			parent := t.TempDir()
+			dir, stage := filepath.Join(parent, "active"), filepath.Join(parent, "stage")
+			for path, contents := range map[string]string{dir: "old", stage: "new"} {
+				if err := os.Mkdir(path, 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(path, "app.container"), []byte(contents), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			original := runSystemctl
+			t.Cleanup(func() { runSystemctl = original })
+			var calls []string
+			cause := errors.New("injected failure")
+			failed := false
+			runSystemctl = func(_ context.Context, args ...string) error {
+				calls = append(calls, strings.Join(args, " "))
+				if args[0] == failure && !failed {
+					failed = true
+					return cause
+				}
+				if args[0] == "start" && failed {
+					data, err := os.ReadFile(filepath.Join(dir, "app.container"))
+					if err != nil || string(data) != "old" {
+						t.Fatalf("previous units were not restored before restart: %q, %v", data, err)
+					}
+				}
+				return nil
+			}
+			previous := map[string]bool{"old-active": true, "old-stopped": true}
+			err := activateQuadlets(t.Context(), dir, stage, previous, map[string]bool{"old-active": true}, map[string]bool{"new": true})
+			if !errors.Is(err, cause) || !strings.Contains(err.Error(), "restored previous deployment") {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			want := []string{"stop old-active.service", "stop old-stopped.service", "daemon-reload"}
+			if failure == "start" {
+				want = append(want, "start new.service", "stop new.service")
+			}
+			want = append(want, "daemon-reload", "start old-active.service")
+			if !slices.Equal(calls, want) {
+				t.Fatalf("calls = %v, want %v", calls, want)
+			}
+			if _, err := os.Stat(stage + "-previous"); !os.IsNotExist(err) {
+				t.Fatalf("previous files should be back in place: %v", err)
+			}
+		})
+	}
 }
