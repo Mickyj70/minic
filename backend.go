@@ -42,14 +42,21 @@ func podman(ctx context.Context, args ...string) (string, error) {
 	}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
-	action := args[0]
-	switch action {
-	case "--connection":
-		action = args[2]
-	case "--remote=false":
-		action = args[1]
+	action := ""
+	if len(args) > 0 {
+		action = args[0]
+		switch action {
+		case "--connection":
+			if len(args) > 2 {
+				action = args[2]
+			}
+		case "--remote=false":
+			if len(args) > 1 {
+				action = args[1]
+			}
+		}
 	}
-	if action == "pull" || action == "machine" && len(args) > 1 && args[1] == "init" {
+	if action == "pull" || (action == "machine" && len(args) > 1 && args[1] == "init") {
 		cmd.Stderr = io.MultiWriter(&stderr, os.Stderr)
 	}
 	output, err := cmd.Output()
@@ -110,35 +117,24 @@ type machineInfo struct {
 }
 
 func (b backend) machineInfo(ctx context.Context) (machineInfo, error) {
-	out, err := b.execute(ctx, "machine", "list", "--format", "json")
+	out, err := b.execute(ctx, "machine", "inspect", machine)
 	if err != nil {
+		if isNotFound(err, "machine") {
+			return machineInfo{}, nil
+		}
 		return machineInfo{}, err
 	}
-	var machines []struct {
-		Name              string
-		Running, Starting bool
-	}
-	if err := json.Unmarshal([]byte(out), &machines); err != nil {
+	var info []machineInfo
+	if err := json.Unmarshal([]byte(out), &info); err != nil {
 		return machineInfo{}, err
 	}
-	for _, item := range machines {
-		if item.Name != machine {
-			continue
-		}
-		out, err := b.execute(ctx, "machine", "inspect", machine)
-		if err != nil {
-			return machineInfo{}, err
-		}
-		var info []machineInfo
-		if err := json.Unmarshal([]byte(out), &info); err != nil {
-			return machineInfo{}, err
-		}
-		if len(info) != 1 {
-			return machineInfo{}, fmt.Errorf("unexpected Podman machine inspect output")
-		}
-		return info[0], nil
+	if len(info) == 0 {
+		return machineInfo{}, nil
 	}
-	return machineInfo{}, nil
+	if len(info) != 1 {
+		return machineInfo{}, fmt.Errorf("unexpected Podman machine inspect output")
+	}
+	return info[0], nil
 }
 
 func (b backend) startVM(ctx context.Context, cpus, ram int) error {
@@ -205,29 +201,41 @@ func (b backend) checkEngine(ctx context.Context) error {
 	return nil
 }
 
-func (b backend) exists(ctx context.Context, kind, name string) (bool, error) {
-	_, err := b.run(ctx, kind, "exists", name)
-	if err == nil {
-		return true, nil
+func isNotFound(err error, kind string) bool {
+	if err == nil || errors.Is(err, exec.ErrNotFound) {
+		return false
 	}
-	var exit *exec.ExitError
-	if errors.As(err, &exit) && exit.ExitCode() == 1 {
-		return false, nil
+	message := strings.ToLower(strings.TrimSpace(err.Error()))
+	if i := strings.LastIndex(message, "error: "); i >= 0 {
+		message = message[i+len("error: "):]
 	}
-	return false, err
+	missingObject := "no such " + kind
+	if message == missingObject || strings.HasPrefix(message, missingObject+" ") {
+		return kind != "machine"
+	}
+	switch kind {
+	case "machine":
+		return strings.HasSuffix(message, "vm does not exist")
+	case "image":
+		return strings.HasSuffix(message, "image not known")
+	case "container":
+		return strings.HasPrefix(message, "no container with name or id ")
+	case "network":
+		return strings.HasSuffix(message, "network not found")
+	}
+	return false
 }
 
 func (b backend) owned(ctx context.Context, kind, name, id string) (bool, error) {
-	exists, err := b.exists(ctx, kind, name)
-	if !exists || err != nil {
-		return exists, err
-	}
 	format := "{{index .Labels \"" + owner + "\"}}"
 	if kind == "container" {
 		format = "{{index .Config.Labels \"" + owner + "\"}}"
 	}
 	out, err := b.run(ctx, kind, "inspect", "--format", format, name)
 	if err != nil {
+		if isNotFound(err, kind) {
+			return false, nil
+		}
 		return false, err
 	}
 	if out != id {

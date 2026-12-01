@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -22,15 +23,44 @@ func publish(port types.ServicePortConfig) string {
 	return net.JoinHostPort(host, port.Published) + ":" + strconv.Itoa(int(port.Target)) + "/" + port.Protocol
 }
 
-func serviceOptions(p *project, s types.ServiceConfig) []string {
-	var args []string
+func serviceEnvFile(s types.ServiceConfig) (string, []string) {
+	var buf strings.Builder
+	var fallback []string
 	for _, key := range sortedKeys(s.Environment) {
-		if value := s.Environment[key]; value != nil {
-			args = append(args, "--env", key+"="+*value)
+		value := s.Environment[key]
+		if value == nil {
+			fallback = append(fallback, "--unsetenv", key)
 		} else {
-			args = append(args, "--unsetenv", key)
+			buf.WriteString(key)
+			buf.WriteByte('=')
+			buf.WriteString(*value)
+			buf.WriteByte('\n')
 		}
 	}
+	return buf.String(), fallback
+}
+
+func writeTempEnvFile(content string) (string, func(), error) {
+	f, err := os.CreateTemp("", "minic-env-*")
+	if err != nil {
+		return "", nil, err
+	}
+	path := f.Name()
+	cleanup := func() { _ = os.Remove(path) }
+	if _, err := f.WriteString(content); err != nil {
+		_ = f.Close()
+		cleanup()
+		return "", nil, err
+	}
+	if err := f.Close(); err != nil {
+		cleanup()
+		return "", nil, err
+	}
+	return path, cleanup, nil
+}
+
+func serviceOptions(p *project, s types.ServiceConfig) []string {
+	var args []string
 	for _, port := range s.Ports {
 		args = append(args, "--publish", publish(port))
 	}
@@ -45,27 +75,28 @@ func serviceOptions(p *project, s types.ServiceConfig) []string {
 		args = append(args, "--memory", strconv.FormatInt(int64(s.MemLimit), 10))
 	}
 	if h := s.HealthCheck; h != nil {
-		if h.Disable || h.Test[0] == "NONE" {
-			return append(args, "--no-healthcheck")
-		}
-		command := []string(h.Test[1:])
-		if h.Test[0] == "CMD-SHELL" {
-			command = []string{"/bin/sh", "-c", h.Test[1]}
-		}
-		test, _ := json.Marshal(command)
-		args = append(args, "--health-cmd", string(test))
-		for _, entry := range []struct {
-			flag     string
-			duration *types.Duration
-		}{
-			{"--health-interval", h.Interval}, {"--health-timeout", h.Timeout}, {"--health-start-period", h.StartPeriod}, {"--health-start-interval", h.StartInterval},
-		} {
-			if entry.duration != nil {
-				args = append(args, entry.flag, time.Duration(*entry.duration).String())
+		if healthDisabled(h) {
+			args = append(args, "--no-healthcheck")
+		} else {
+			command := []string(h.Test[1:])
+			if h.Test[0] == "CMD-SHELL" {
+				command = []string{"/bin/sh", "-c", h.Test[1]}
 			}
-		}
-		if h.Retries != nil {
-			args = append(args, "--health-retries", strconv.FormatUint(*h.Retries, 10))
+			test, _ := json.Marshal(command)
+			args = append(args, "--health-cmd", string(test))
+			for _, entry := range []struct {
+				flag     string
+				duration *types.Duration
+			}{
+				{"--health-interval", h.Interval}, {"--health-timeout", h.Timeout}, {"--health-start-period", h.StartPeriod}, {"--health-start-interval", h.StartInterval},
+			} {
+				if entry.duration != nil {
+					args = append(args, entry.flag, time.Duration(*entry.duration).String())
+				}
+			}
+			if h.Retries != nil {
+				args = append(args, "--health-retries", strconv.FormatUint(*h.Retries, 10))
+			}
 		}
 	}
 	return args
@@ -99,39 +130,48 @@ func (b backend) ensureResource(ctx context.Context, p *project, kind, name stri
 }
 
 func (b backend) image(ctx context.Context, image string) (string, error) {
-	exists, err := b.exists(ctx, "image", image)
-	if err != nil {
+	id, err := b.run(ctx, "image", "inspect", "--format", "{{.Id}}", image)
+	if err == nil {
+		return id, nil
+	}
+	if !isNotFound(err, "image") {
 		return "", err
 	}
-	if !exists {
-		if _, err := b.run(ctx, "pull", image); err != nil {
-			return "", err
-		}
+	if _, err := b.run(ctx, "pull", image); err != nil {
+		return "", err
 	}
 	return b.run(ctx, "image", "inspect", "--format", "{{.Id}}", image)
 }
 
-func (b backend) waitHealthy(ctx context.Context, name string) error {
+func (b backend) waitHealthy(ctx context.Context, name string, timeout time.Duration) error {
 	if b.timing != nil {
 		started := time.Now()
 		defer func() { b.timing.health += time.Since(started) }()
 	}
-	waitCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	if timeout <= 0 {
+		timeout = 2 * time.Minute
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
-		out, err := b.run(waitCtx, "container", "inspect", "--format", "{{.State.Running}} {{.State.Health.Status}}", name)
+		out, err := b.run(waitCtx, "container", "inspect", "--format", "{{.State.Running}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}", name)
 		if err != nil {
 			return err
 		}
-		if out == "true healthy" {
-			return nil
-		}
-		if !strings.HasPrefix(out, "true ") && out != "true" {
+		fields := strings.Fields(out)
+		if len(fields) == 0 || fields[0] != "true" {
 			return fmt.Errorf("%s stopped before becoming healthy", name)
 		}
-		if out == "true" || out == "true <no value>" || out == "true unhealthy" {
+		status := ""
+		if len(fields) > 1 {
+			status = fields[1]
+		}
+		switch status {
+		case "healthy":
+			return nil
+		case "none", "<no value>", "unhealthy":
 			return fmt.Errorf("%s has no passing health check (%s)", name, out)
 		}
 		select {
@@ -151,6 +191,18 @@ func (b backend) removeContainer(ctx context.Context, name string) error {
 }
 
 func (b backend) up(ctx context.Context, p *project) error {
+	current, err := b.containers(ctx, p)
+	if err != nil {
+		return err
+	}
+	existing := make(map[string]container, len(current))
+	for _, c := range current {
+		name := c.Labels[serviceLabel]
+		if len(c.Names) == 0 || p.container(name) != c.Names[0] {
+			return fmt.Errorf("unexpected container for service %q", name)
+		}
+		existing[name] = c
+	}
 	images := map[string]string{}
 	hashes := map[string]string{}
 	for _, name := range p.order {
@@ -167,8 +219,10 @@ func (b backend) up(ctx context.Context, p *project) error {
 			return err
 		}
 		hashes[name] = fmt.Sprintf("%x", sha256.Sum256(encoded))
-		if _, err := b.owned(ctx, "container", p.container(name), p.id); err != nil {
-			return fmt.Errorf("service %s: %w", name, err)
+		if _, ok := existing[name]; !ok {
+			if _, err := b.owned(ctx, "container", p.container(name), p.id); err != nil {
+				return fmt.Errorf("service %s: %w", name, err)
+			}
 		}
 	}
 	if err := b.ensureResource(ctx, p, "network", p.network()); err != nil {
@@ -179,61 +233,57 @@ func (b backend) up(ctx context.Context, p *project) error {
 			return err
 		}
 	}
-	current, err := b.containers(ctx, p)
-	if err != nil {
-		return err
-	}
 	// Remove obsolete containers in advance so a port can move between services.
 	for _, c := range current {
 		name := c.Labels[serviceLabel]
-		if len(c.Names) == 0 || p.container(name) != c.Names[0] {
-			return fmt.Errorf("unexpected container for service %q", name)
-		}
 		if hashes[name] != c.Labels[hashLabel] || hashes[name] == "" {
 			if err := b.removeContainer(ctx, c.Names[0]); err != nil {
 				return fmt.Errorf("replace service %s: %w", name, err)
 			}
+			delete(existing, name)
 		}
 	}
 	for _, name := range p.order {
-		if err := b.startService(ctx, p, name, images[p.Services[name].Image], hashes[name]); err != nil {
+		if err := b.startService(ctx, p, name, images[p.Services[name].Image], hashes[name], existing); err != nil {
 			return fmt.Errorf("service %s: %w", name, err)
 		}
 	}
 	return nil
 }
 
-func (b backend) startService(ctx context.Context, p *project, name, imageID, hash string) error {
+func (b backend) startService(ctx context.Context, p *project, name, imageID, hash string, existing map[string]container) error {
 	service := p.Services[name]
 	for _, dep := range sortedKeys(service.DependsOn) {
 		if service.DependsOn[dep].Condition == "service_healthy" {
-			if err := b.waitHealthy(ctx, p.container(dep)); err != nil {
+			if err := b.waitHealthy(ctx, p.container(dep), healthTimeout(p.Services[dep])); err != nil {
 				return err
 			}
 		}
 	}
 	cname := p.container(name)
-	exists, err := b.owned(ctx, "container", cname, p.id)
-	if err != nil {
-		return err
-	}
-	if !exists {
-		args := []string{"create", "--pull=never", "--name", cname, "--network", p.network(), "--network-alias", name,
-			"--label", owner + "=" + p.id, "--label", serviceLabel + "=" + name, "--label", hashLabel + "=" + hash}
-		args = append(args, serviceOptions(p, service)...)
-		args = append(args, imageID)
-		args = append(args, service.Command...)
-		if _, err := b.run(ctx, args...); err != nil {
-			return err
+	if c, ok := existing[name]; ok {
+		if strings.EqualFold(c.State, "running") {
+			return nil
 		}
 		_, err := b.run(ctx, "start", cname)
 		return err
 	}
-	running, err := b.run(ctx, "container", "inspect", "--format", "{{.State.Running}}", cname)
-	if err != nil || running == "true" {
-		return err
+	args := []string{"run", "-d", "--pull=never", "--name", cname, "--network", p.network(), "--network-alias", name,
+		"--label", owner + "=" + p.id, "--label", serviceLabel + "=" + name, "--label", hashLabel + "=" + hash}
+	envContent, envFallback := serviceEnvFile(service)
+	if envContent != "" {
+		envPath, cleanup, err := writeTempEnvFile(envContent)
+		if err != nil {
+			return err
+		}
+		defer cleanup()
+		args = append(args, "--env-file", envPath)
 	}
-	_, err = b.run(ctx, "start", cname)
+	args = append(args, envFallback...)
+	args = append(args, serviceOptions(p, service)...)
+	args = append(args, imageID)
+	args = append(args, service.Command...)
+	_, err := b.run(ctx, args...)
 	return err
 }
 

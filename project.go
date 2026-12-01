@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/compose-spec/compose-go/v2/cli"
 	"github.com/compose-spec/compose-go/v2/types"
@@ -128,6 +129,12 @@ func loadProject(ctx context.Context, path string) (*project, error) {
 		if !component.MatchString(name) || service.Image == "" || strings.HasPrefix(service.Image, "-") {
 			return nil, fmt.Errorf("service %q must have a valid name and image", name)
 		}
+		for _, key := range sortedKeys(service.Environment) {
+			value := service.Environment[key]
+			if value != nil && strings.ContainsAny(*value, "\r\n\x00") {
+				return nil, fmt.Errorf("service %s: environment variable %s must be a single line without NUL bytes", name, key)
+			}
+		}
 		if service.Command != nil && len(service.Command) == 0 {
 			return nil, fmt.Errorf("service %s: empty command override is unsupported", name)
 		}
@@ -158,6 +165,11 @@ func loadProject(ctx context.Context, path string) (*project, error) {
 			if condition.Condition != "service_started" && condition.Condition != "service_healthy" {
 				return nil, fmt.Errorf("service %s: unsupported condition for %s", name, dep)
 			}
+			if condition.Condition == "service_healthy" {
+				if depSvc, ok := p.Services[dep]; ok && healthDisabled(depSvc.HealthCheck) {
+					return nil, fmt.Errorf("service %s: depends_on %s with service_healthy, but %s disables healthcheck", name, dep, dep)
+				}
+			}
 		}
 	}
 	seen := map[string]bool{}
@@ -180,6 +192,7 @@ func loadProject(ctx context.Context, path string) (*project, error) {
 				return err
 			}
 		}
+		visiting[name] = false
 		seen[name] = true
 		p.order = append(p.order, name)
 		return nil
@@ -204,3 +217,36 @@ func sortedKeys[V any](m map[string]V) []string {
 func (p *project) container(name string) string { return p.id + "-" + name }
 func (p *project) volume(name string) string    { return p.id + "-vol-" + name }
 func (p *project) network() string              { return p.id + "-net" }
+
+func healthDisabled(h *types.HealthCheckConfig) bool {
+	return h != nil && (h.Disable || (len(h.Test) > 0 && h.Test[0] == "NONE"))
+}
+
+func healthTimeout(s types.ServiceConfig) time.Duration {
+	const minTimeout = 2 * time.Minute
+	h := s.HealthCheck
+	if h == nil || healthDisabled(h) {
+		return minTimeout
+	}
+	var startPeriod time.Duration
+	if h.StartPeriod != nil {
+		startPeriod = time.Duration(*h.StartPeriod)
+	}
+	interval := 30 * time.Second
+	if h.Interval != nil {
+		interval = time.Duration(*h.Interval)
+	}
+	timeout := 30 * time.Second
+	if h.Timeout != nil {
+		timeout = time.Duration(*h.Timeout)
+	}
+	retries := uint64(3)
+	if h.Retries != nil {
+		retries = *h.Retries
+	}
+	calc := startPeriod + time.Duration(retries)*(interval+timeout) + 30*time.Second
+	if calc < minTimeout {
+		return minTimeout
+	}
+	return calc
+}
