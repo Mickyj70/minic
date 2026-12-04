@@ -18,7 +18,7 @@ import (
 
 var version = "dev"
 
-const usage = "usage: minic [-f compose.yaml] [--timing] {doctor|up|down|ps|logs [--tail N] [service]|deploy|vm start|vm stop|vm status|version}"
+const usage = "usage: minic [-f compose.yaml] [--timing] {doctor|up|down|ps|logs [--tail N] [service]|deploy|tui|vm start|vm stop|vm status|version}"
 
 func run(ctx context.Context, b backend, args []string, out io.Writer) error {
 	flags := flag.NewFlagSet("minic", flag.ContinueOnError)
@@ -56,7 +56,7 @@ func run(ctx context.Context, b backend, args []string, out io.Writer) error {
 	}
 	command := args[0]
 	switch command {
-	case "doctor", "up", "down", "ps", "deploy", "logs":
+	case "doctor", "up", "down", "ps", "deploy", "logs", "tui":
 	default:
 		return errors.New(usage)
 	}
@@ -83,6 +83,9 @@ func run(ctx context.Context, b backend, args []string, out io.Writer) error {
 	}
 	if (command == "logs" && len(subArgs) > 1) || (command != "logs" && len(subArgs) > 0) {
 		return errors.New(usage)
+	}
+	if command == "tui" {
+		return openDashboard(ctx, b, file, out)
 	}
 	if command == "deploy" && b.mac {
 		return errors.New("deploy is available on Linux")
