@@ -17,7 +17,7 @@ for target in darwin/arm64 linux/amd64 linux/arm64; do
     mkdir -p "$out/$name"
     CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath -ldflags "-s -w -X main.version=$version" -o "$out/$name/minic" .
     install -m 0644 LICENSE "$out/$name/LICENSE"
-    install -m 0644 README.md "$out/$name/README.md"
+    install -m 0644 README.md CONTRIBUTING.md RELEASING.md "$out/$name/"
     install -m 0644 BENCHMARKS.md "$out/$name/BENCHMARKS.md"
     mkdir -p "$out/$name/examples/postgres"
     cp examples/postgres/compose.yaml "$out/$name/examples/postgres/"
