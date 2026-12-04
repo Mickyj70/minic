@@ -70,6 +70,15 @@ curl -i http://127.0.0.1:8080/
 
 If Podman reports a successful VM start but minic cannot reach the guest, check `podman machine inspect minic` and `podman --connection minic version`. A fresh guest can fail in Fedora CoreOS initialization on Apple Silicon. [Upstream Podman issue](https://github.com/podman-container-tools/podman/issues/28439)
 
+## Terminal dashboard
+
+Run `minic tui` from any directory to see running and stopped containers on the active rootless Podman connection. On Mac, use `v` to start the dedicated VM or `V` to stop it once its containers are down. Quitting the dashboard keeps services running.
+
+- Use the arrow keys to select a container and `/` to filter by name, image, project, state, or health. Clear the search with Backspace.
+- Press Enter for start, stop, and restart actions on containers created by interactive minic. Containers managed by Quadlet or other tools are view-only.
+- Use Tab to cycle through Overview, Logs, Resources, and Projects. Logs refresh for the selected container while the Logs view is open. Resource history shows recent CPU and memory snapshots for running containers.
+- To manage a Compose project in the dashboard, run `minic tui -f compose.yaml`. In Projects, press `u` to create and start declared services, or `d` to confirm project shutdown. Named volumes are retained.
+
 ## Compose support
 
 Use one `compose.yaml` or pass `-f PATH` before the command. The canonical file path determines the project ID and scopes containers, the network, and volumes. Keep the path stable to reuse existing data. Moving a file creates a separate project identity.
