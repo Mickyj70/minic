@@ -23,8 +23,9 @@ var component = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$`)
 
 type project struct {
 	*types.Project
-	id    string
-	order []string
+	id          string
+	displayName string
+	order       []string
 }
 
 func keys(m map[string]any, path string, allowed ...string) error {
@@ -116,7 +117,11 @@ func loadProject(ctx context.Context, path string) (*project, error) {
 	if err != nil {
 		return nil, err
 	}
-	p := &project{Project: model, id: id}
+	displayName := filepath.Base(dir)
+	if name, _ := raw["name"].(string); component.MatchString(name) {
+		displayName = name
+	}
+	p := &project{Project: model, id: id, displayName: displayName}
 	if len(p.Services) == 0 {
 		return nil, fmt.Errorf("no services declared")
 	}

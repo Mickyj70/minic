@@ -103,6 +103,7 @@ func serviceOptions(p *project, s types.ServiceConfig) []string {
 }
 
 type container struct {
+	ID            string
 	Names         []string
 	Labels        map[string]string
 	State, Status string
@@ -269,7 +270,7 @@ func (b backend) startService(ctx context.Context, p *project, name, imageID, ha
 		return err
 	}
 	args := []string{"run", "-d", "--pull=never", "--name", cname, "--network", p.network(), "--network-alias", name,
-		"--label", owner + "=" + p.id, "--label", serviceLabel + "=" + name, "--label", hashLabel + "=" + hash}
+		"--label", owner + "=" + p.id, "--label", projectNameLabel + "=" + p.displayName, "--label", serviceLabel + "=" + name, "--label", hashLabel + "=" + hash}
 	envContent, envFallback := serviceEnvFile(service)
 	if envContent != "" {
 		envPath, cleanup, err := writeTempEnvFile(envContent)

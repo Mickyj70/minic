@@ -19,6 +19,7 @@ import (
 
 const machine = "minic"
 const owner = "io.minic.project"
+const projectNameLabel = "io.minic.project-name"
 const serviceLabel = "io.minic.service"
 const hashLabel = "io.minic.config"
 
@@ -28,7 +29,7 @@ type backend struct {
 	timing  *startupTiming
 }
 
-func podman(ctx context.Context, args ...string) (string, error) {
+func podmanCommand(ctx context.Context, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, "podman", args...)
 	cmd.WaitDelay = 5 * time.Second
 	// Keep ambient Podman settings from redirecting this CLI to another host.
@@ -40,6 +41,11 @@ func podman(ctx context.Context, args ...string) (string, error) {
 			cmd.Env = append(cmd.Env, item)
 		}
 	}
+	return cmd
+}
+
+func podman(ctx context.Context, args ...string) (string, error) {
+	cmd := podmanCommand(ctx, args...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	action := ""
@@ -78,13 +84,15 @@ func podman(ctx context.Context, args ...string) (string, error) {
 	return strings.TrimSpace(string(output)), nil
 }
 
-func (b backend) run(ctx context.Context, args ...string) (string, error) {
+func (b backend) commandArgs(args ...string) []string {
 	if b.mac {
-		args = append([]string{"--connection", machine}, args...)
-	} else {
-		args = append([]string{"--remote=false"}, args...)
+		return append([]string{"--connection", machine}, args...)
 	}
-	return b.execute(ctx, args...)
+	return append([]string{"--remote=false"}, args...)
+}
+
+func (b backend) run(ctx context.Context, args ...string) (string, error) {
+	return b.execute(ctx, b.commandArgs(args...)...)
 }
 
 func lock(name string, exclusive bool) (func(), error) {
