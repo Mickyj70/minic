@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -19,6 +20,7 @@ import (
 )
 
 const dashboardRefresh = 2 * time.Second
+const dashboardStatsRefresh = 6 * time.Second
 
 type dashboardContainer struct {
 	ID, Image, Health, State, Status string
@@ -62,11 +64,14 @@ type dashboardStats struct {
 }
 
 type dashboardSnapshot struct {
-	rows     []dashboardContainer
-	stats    map[string]dashboardStats
-	guest    string
-	err      error
-	statsErr error
+	rows  []dashboardContainer
+	guest string
+	err   error
+}
+
+type dashboardSamples struct {
+	stats []dashboardStats
+	err   error
 }
 
 type dashboardTick struct{}
@@ -74,26 +79,71 @@ type dashboardAction struct {
 	message string
 	err     error
 }
-type dashboardLogs struct {
-	id, output string
-	err        error
+
+const dashboardLogLimit = 64 * 1024
+
+type dashboardLogStream struct {
+	id       string
+	follow   bool
+	cancel   context.CancelFunc
+	mu       sync.Mutex
+	data     []byte
+	finished bool
+	err      error
+}
+
+func (s *dashboardLogStream) Write(data []byte) (int, error) {
+	n := len(data)
+	if n > dashboardLogLimit {
+		data = data[n-dashboardLogLimit:]
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if excess := len(s.data) + len(data) - dashboardLogLimit; excess > 0 {
+		copy(s.data, s.data[excess:])
+		s.data = s.data[:len(s.data)-excess]
+	}
+	s.data = append(s.data, data...)
+	return n, nil
+}
+
+func (s *dashboardLogStream) text() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return string(s.data)
+}
+
+type dashboardHealth struct {
+	id      string
+	summary string
+}
+
+type dashboardLogsEnded struct {
+	stream *dashboardLogStream
+	err    error
 }
 
 type dashboard struct {
-	confirmedRow                                   dashboardContainer
-	ctx                                            context.Context
-	engine                                         backend
-	file                                           string
-	project                                        *project
-	projectErr                                     error
-	snapshot                                       dashboardSnapshot
-	selected                                       string
-	tab                                            int
-	width, height                                  int
-	loading, logsLoading, busy, actions, filtering bool
-	filter, confirmation, notice                   string
-	logs                                           dashboardLogs
-	history                                        map[string][]dashboardStats
+	statsPending                      bool
+	statsChecked, statsAt             time.Time
+	statsErr                          error
+	health                            dashboardHealth
+	healthPending                     bool
+	healthChecked                     time.Time
+	confirmedRow                      dashboardContainer
+	ctx                               context.Context
+	engine                            backend
+	file                              string
+	project                           *project
+	projectErr                        error
+	snapshot                          dashboardSnapshot
+	selected                          string
+	tab                               int
+	width, height                     int
+	loading, busy, actions, filtering bool
+	filter, confirmation, notice      string
+	logs                              *dashboardLogStream
+	history                           map[string][]dashboardStats
 }
 
 func openDashboard(ctx context.Context, engine backend, file string, output io.Writer) error {
@@ -141,34 +191,36 @@ func (m dashboard) refresh() tea.Msg {
 		s.err = err
 		return s
 	}
-	slices.SortFunc(s.rows, func(a, b dashboardContainer) int { return strings.Compare(a.name(), b.name()) })
-	for _, c := range s.rows {
-		if !strings.EqualFold(c.State, "running") {
-			continue
-		}
-		out, err = m.engine.run(ctx, "stats", "--no-stream", "--no-trunc", "--format", "json")
-		var stats []dashboardStats
-		if err == nil {
-			err = json.Unmarshal([]byte(out), &stats)
-		}
-		if err != nil {
-			s.statsErr = err
-			break
-		}
-		s.stats = make(map[string]dashboardStats, len(stats))
-		for _, sample := range stats {
-			s.stats[sample.ID] = sample
-		}
-		break
-	}
+	slices.SortFunc(s.rows, func(a, b dashboardContainer) int { return strings.Compare(m.rowLabel(a), m.rowLabel(b)) })
 	return s
+}
+
+func (m *dashboard) loadStats() tea.Cmd {
+	if m.statsPending || time.Since(m.statsChecked) < dashboardStatsRefresh ||
+		!slices.ContainsFunc(m.snapshot.rows, func(c dashboardContainer) bool { return strings.EqualFold(c.State, "running") }) {
+		return nil
+	}
+	m.statsPending = true
+	m.statsChecked = time.Now()
+	return m.fetchStats
+}
+
+func (m dashboard) fetchStats() tea.Msg {
+	ctx, cancel := context.WithTimeout(m.ctx, 5*time.Second)
+	defer cancel()
+	out, err := m.engine.run(ctx, "stats", "--no-stream", "--no-trunc", "--format", "json")
+	var samples []dashboardStats
+	if err == nil {
+		err = json.Unmarshal([]byte(out), &samples)
+	}
+	return dashboardSamples{stats: samples, err: err}
 }
 
 func (m dashboard) visible() []dashboardContainer {
 	filter := strings.ToLower(m.filter)
 	var rows []dashboardContainer
 	for _, row := range m.snapshot.rows {
-		if strings.Contains(strings.ToLower(row.name()+" "+row.Image+" "+row.Labels[owner]+" "+row.State+" "+row.Health), filter) {
+		if strings.Contains(strings.ToLower(m.rowLabel(row)+" "+row.name()+" "+row.Image+" "+row.Labels[owner]+" "+row.State+" "+row.health()), filter) {
 			rows = append(rows, row)
 		}
 	}
@@ -200,20 +252,63 @@ func (m *dashboard) selectRow(delta int) {
 }
 
 func (m *dashboard) loadLogs() tea.Cmd {
-	id := m.selected
-	if id == "" || m.tab != 1 || m.logsLoading {
+	row := m.current()
+	follow := strings.EqualFold(row.State, "running")
+	if m.logs != nil {
+		if m.tab == 1 && m.logs.id == row.ID && m.logs.follow == follow {
+			return nil
+		}
+		m.logs.cancel()
+		m.logs = nil
+	}
+	if m.tab != 1 || row.ID == "" {
 		return nil
 	}
-	m.logsLoading = true
+	ctx, cancel := context.WithCancel(m.ctx)
+	stream := &dashboardLogStream{id: row.ID, follow: follow, cancel: cancel}
+	m.logs = stream
+	engine := m.engine
+	return func() tea.Msg {
+		defer cancel()
+		if !follow {
+			var stop context.CancelFunc
+			ctx, stop = context.WithTimeout(ctx, 5*time.Second)
+			defer stop()
+		}
+		err := engine.writeLogs(ctx, row.ID, 80, follow, stream)
+		return dashboardLogsEnded{stream: stream, err: err}
+	}
+}
+
+func (m *dashboard) loadHealth() tea.Cmd {
+	row := m.current()
+	if m.tab != 0 || row.ID == "" || row.health() == "—" || m.healthPending ||
+		m.health.id == row.ID && time.Since(m.healthChecked) < 8*time.Second {
+		return nil
+	}
+	m.healthPending = true
 	ctx, engine := m.ctx, m.engine
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
-		out, err := engine.run(ctx, "logs", "--tail", "80", id)
-		if len(out) > 64*1024 {
-			out = out[len(out)-64*1024:]
+		output, err := engine.run(ctx, "container", "inspect", "--format", "{{json .State.Health}}", row.ID)
+		var health struct {
+			Log []struct {
+				End      string
+				ExitCode int
+			}
 		}
-		return dashboardLogs{id: id, output: out, err: err}
+		summary := "no probe result yet"
+		if err != nil || json.Unmarshal([]byte(output), &health) != nil {
+			summary = "probe details unavailable"
+		} else if len(health.Log) > 0 {
+			probe := health.Log[len(health.Log)-1]
+			summary = fmt.Sprintf("exit %d", probe.ExitCode)
+			if stamp, err := time.Parse(time.RFC3339Nano, probe.End); err == nil {
+				summary += " at " + stamp.Local().Format("15:04:05")
+			}
+		}
+		return dashboardHealth{id: row.ID, summary: summary}
 	}
 }
 
@@ -276,31 +371,44 @@ func (m dashboard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case dashboardSnapshot:
 		m.snapshot, m.loading = msg, false
 		m.selectRow(0)
-		history := make(map[string][]dashboardStats, len(msg.stats))
-		for id, sample := range msg.stats {
-			prev := m.history[id]
-			if len(prev) >= 12 {
-				prev = prev[len(prev)-11:]
-			}
-			history[id] = append(prev, sample)
+		history := make(map[string][]dashboardStats, len(msg.rows))
+		for _, row := range msg.rows {
+			history[row.ID] = m.history[row.ID]
 		}
 		m.history = history
-		logs := m.loadLogs()
-		return m, tea.Batch(tea.Tick(dashboardRefresh, func(time.Time) tea.Msg { return dashboardTick{} }), logs)
+		logs, health, stats := m.loadLogs(), m.loadHealth(), m.loadStats()
+		return m, tea.Batch(tea.Tick(dashboardRefresh, func(time.Time) tea.Msg { return dashboardTick{} }), logs, health, stats)
+	case dashboardSamples:
+		m.statsPending, m.statsErr = false, msg.err
+		if msg.err == nil {
+			m.statsAt = time.Now()
+			for _, sample := range msg.stats {
+				prev, known := m.history[sample.ID]
+				if !known {
+					continue
+				}
+				if len(prev) >= 12 {
+					prev = prev[len(prev)-11:]
+				}
+				m.history[sample.ID] = append(prev, sample)
+			}
+		}
+
 	case dashboardTick:
 		if !m.loading {
 			m.loading = true
 			return m, m.refresh
 		}
-	case dashboardLogs:
-		m.logsLoading = false
-		if m.selected == msg.id {
-			m.logs = msg
+	case dashboardHealth:
+		m.healthPending = false
+		m.health, m.healthChecked = msg, time.Now()
+		cmd := m.loadHealth()
+		return m, cmd
+	case dashboardLogsEnded:
+		if m.logs == msg.stream {
+			m.logs.finished, m.logs.err = true, msg.err
 		}
-		if m.selected != msg.id {
-			cmd := m.loadLogs()
-			return m, cmd
-		}
+
 	case dashboardAction:
 		m.busy = false
 		m.notice = msg.message + " completed"
@@ -339,7 +447,7 @@ func (m dashboard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.filter += msg.Key().Text
 			}
 			m.selectRow(0)
-			cmd := m.loadLogs()
+			cmd := tea.Batch(m.loadLogs(), m.loadHealth())
 			return m, cmd
 		}
 		switch key {
@@ -353,25 +461,38 @@ func (m dashboard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.filtering = true
 		case "up", "k":
 			m.selectRow(-1)
-			cmd := m.loadLogs()
+			cmd := tea.Batch(m.loadLogs(), m.loadHealth())
 			return m, cmd
 		case "down", "j":
 			m.selectRow(1)
-			cmd := m.loadLogs()
+			cmd := tea.Batch(m.loadLogs(), m.loadHealth())
 			return m, cmd
 		case "tab":
 			m.tab = (m.tab + 1) % 4
 			m.actions = false
-			cmd := m.loadLogs()
+			cmd := tea.Batch(m.loadLogs(), m.loadHealth())
 			return m, cmd
 		case "esc":
-			m.actions = false
+			if m.actions {
+				m.actions = false
+			} else if m.filter != "" {
+				m.filter = ""
+				m.selectRow(0)
+				cmd := m.loadLogs()
+				return m, cmd
+			}
 		case "enter":
 			m.actions = !m.actions
 		case "g":
 			if !m.loading {
 				m.loading = true
-				return m, m.refresh
+				m.healthChecked = time.Time{}
+				if m.logs != nil && m.logs.finished {
+					m.logs.cancel()
+					m.logs = nil
+				}
+				logs := m.loadLogs()
+				return m, tea.Batch(m.refresh, logs)
 			}
 		case "v":
 			if m.snapshot.guest == "Mac VM stopped" {
@@ -383,7 +504,7 @@ func (m dashboard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.confirmation, m.confirmedRow = "stop VM", dashboardContainer{}
 			}
 		case "u":
-			if m.tab == 3 && m.project != nil {
+			if m.project != nil && (m.tab == 3 || m.emptyInventory()) {
 				cmd := m.execute("up", dashboardContainer{})
 				return m, cmd
 			}
@@ -431,6 +552,45 @@ func dashboardCell(s string, width int) string {
 	return s + strings.Repeat(" ", max(0, width-ansi.StringWidth(s)))
 }
 
+func (m dashboard) rowLabel(c dashboardContainer) string {
+	id, service := c.Labels[owner], c.Labels[serviceLabel]
+	if id == "" || service == "" {
+		return c.name()
+	}
+	if m.project != nil && id == m.project.id {
+		return m.project.displayName + " / " + service
+	}
+	if name := c.Labels[projectNameLabel]; name != "" {
+		return name + " / " + service
+	}
+	return id + " / " + service
+}
+
+func (m dashboard) emptyInventory() bool {
+	return m.snapshot.guest != "" && m.snapshot.err == nil && len(m.snapshot.rows) == 0
+}
+
+func (m dashboard) emptyState() string {
+	switch {
+	case m.snapshot.err != nil:
+		return " Press g to retry the connection."
+	case m.snapshot.guest == "":
+		return " Connecting to Podman…"
+	case m.snapshot.guest == "Mac VM stopped" && m.project != nil:
+		return " VM is stopped. Press u to start " + m.project.displayName + " and its VM."
+	case m.snapshot.guest == "Mac VM stopped":
+		return " VM is stopped. Press v to start it or open a Compose project."
+	case !m.emptyInventory():
+		return " No containers match the filter. Press Esc to clear it."
+	case m.project != nil:
+		return " No containers yet. Press u to start " + m.project.displayName + "."
+	case m.projectErr != nil:
+		return " Compose configuration needs attention. Open Projects for details."
+	default:
+		return " No containers yet. Open a project with minic tui -f compose.yaml."
+	}
+}
+
 func (m dashboard) View() tea.View {
 	width := max(1, m.width)
 	var lines []string
@@ -470,15 +630,22 @@ func (m dashboard) View() tea.View {
 			if row.ID == m.selected {
 				marker = "›"
 			}
-			sample := m.snapshot.stats[row.ID]
-			line(marker + rowText(row.name(), row.State, row.health(), orDash(sample.CPU), orDash(sample.Memory)))
+			var sample dashboardStats
+			if history := m.history[row.ID]; len(history) > 0 && strings.EqualFold(row.State, "running") {
+				sample = history[len(history)-1]
+			}
+			line(marker + rowText(m.rowLabel(row), row.State, row.health(), orDash(sample.CPU), orDash(sample.Memory)))
 		}
 		if len(rows) == 0 {
-			line(" No matching containers")
+			line(m.emptyState())
 		}
 		line(strings.Repeat("─", width))
 		row := m.current()
-		line(" " + []string{"Overview", "Logs", "Resources", "Projects"}[m.tab] + " / " + row.name())
+		section := []string{"Overview", "Logs", "Resources", "Projects"}[m.tab]
+		if row.ID != "" && m.tab != 3 {
+			section += " / " + m.rowLabel(row)
+		}
+		line(" " + section)
 		details := m.detailLines(row)
 		available := max(0, m.height-len(lines)-3)
 		if m.tab == 1 && len(details) > available {
@@ -507,6 +674,8 @@ func (m dashboard) View() tea.View {
 		}
 		if m.tab == 3 {
 			footer = " u Up  d Down  " + footer
+		} else if m.emptyInventory() && m.project != nil {
+			footer = " u Up  " + footer
 		}
 		line(footer)
 	}
@@ -528,23 +697,34 @@ func (m dashboard) detailLines(row dashboardContainer) []string {
 		if row.ID == "" {
 			return []string{" Select a container to see recent logs."}
 		}
-		if m.logs.id != row.ID {
+		if m.logs == nil || m.logs.id != row.ID {
 			return []string{" Loading logs…"}
 		}
-		if m.logs.err != nil {
-			return []string{m.logs.err.Error()}
-		}
-		return strings.Split(m.logs.output, "\n")
-	case 2:
-		if m.snapshot.statsErr != nil {
-			return []string{" Metrics unavailable: " + m.snapshot.statsErr.Error()}
-		}
 		var lines []string
+		content := strings.TrimRight(m.logs.text(), "\r\n")
+		if content != "" {
+			lines = strings.Split(content, "\n")
+		} else if !m.logs.finished {
+			lines = []string{" Waiting for logs…"}
+		} else {
+			lines = []string{" No log output."}
+		}
+		if m.logs.err != nil {
+			lines = append(lines, m.logs.err.Error())
+		}
+		return lines
+	case 2:
+		var lines []string
+		if m.statsErr != nil {
+			lines = append(lines, " Latest sample failed; readings may be stale: "+m.statsErr.Error())
+		} else if !m.statsAt.IsZero() {
+			lines = append(lines, " Last sample "+time.Since(m.statsAt).Round(time.Second).String()+" ago")
+		}
 		for _, sample := range m.history[row.ID] {
 			lines = append(lines, " CPU "+orDash(sample.CPU)+"    Memory "+orDash(sample.Memory))
 		}
-		if len(lines) == 0 {
-			return []string{" Resource samples appear after the container starts."}
+		if len(m.history[row.ID]) == 0 {
+			lines = append(lines, " Resource samples appear after the container starts.")
 		}
 		return lines
 	case 3:
@@ -578,8 +758,11 @@ func (m dashboard) detailLines(row dashboardContainer) []string {
 			ownership = "Managed by minic"
 		}
 		details := []string{" Image    " + row.Image, " Status   " + row.Status, " Control  " + ownership}
+		if m.health.id == row.ID {
+			details = append(details, " Probe    "+m.health.summary)
+		}
 		if id := row.Labels[owner]; id != "" {
-			details = append(details, " Project  "+id)
+			details = append(details, " Project  "+id, " Container "+row.name())
 		}
 		for _, port := range row.Ports {
 			if port.HostPort != 0 {

@@ -162,7 +162,7 @@ func unitFiles(p *project, dir string, images map[string]string) map[string]stri
 			files[envFile] = envContent
 			unit.WriteString("EnvironmentFile=" + filepath.Join(dir, envFile) + "\n")
 		}
-		args := append([]string{"--label", owner + "=" + p.id, "--label", serviceLabel + "=" + name}, envFallback...)
+		args := append([]string{"--label", owner + "=" + p.id, "--label", projectNameLabel + "=" + p.displayName, "--label", serviceLabel + "=" + name}, envFallback...)
 		args = append(args, serviceOptions(p, s)...)
 		unit.WriteString("PodmanArgs=" + systemdArgs(args) + "\n")
 		if healthy[name] {

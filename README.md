@@ -47,13 +47,13 @@ For a source build or an extracted archive, run `./minic -f examples/postgres/co
 
 Open [Adminer](http://127.0.0.1:18080/) and choose **PostgreSQL**. Enter `db` as the server, `minic` as the username and database, and `minic-local-demo` as the password. The first startup downloads any missing VM and container images.
 
-Run `minic logs --tail 50 db` to inspect the database logs. Run `minic down` from the demo directory to remove the project's containers while retaining its named volumes. On Mac, `minic vm stop` frees the guest's memory once its containers are stopped.
+Run `minic logs --tail 50 db` for recent output or `minic logs --follow db` to watch new lines. Press Ctrl+C to leave the log stream. Run `minic down` from the demo directory to remove the project's containers while retaining its named volumes. On Mac, `minic vm stop` frees the guest's memory once its containers are stopped.
 
 On Mac, `minic vm status` shows the guest state. The default reservation is 2 vCPUs and 2048 MiB. Before initial VM creation, use `minic vm start --cpus 2 --memory 1024` to choose a 1 GiB guest. If Podman starts the VM but minic cannot connect, check `podman machine inspect minic` and `podman --connection minic version`. [Known Podman first-boot issue](https://github.com/podman-container-tools/podman/issues/28439)
 
 ## Terminal dashboard
 
-Run `./minic tui` with a source build to see running and stopped containers on the active rootless Podman connection. Pass `-f path/to/compose.yaml` if you also want project controls. Quitting the dashboard leaves services running.
+Run `./minic tui` with a source build to see running and stopped containers on the active rootless Podman connection. Pass `-f path/to/compose.yaml` if you also want project controls. Quitting the dashboard leaves services running. With an empty inventory and a loaded Compose file, press `u` to start the project directly.
 
 | Key | Action |
 | --- | --- |
@@ -64,7 +64,7 @@ Run `./minic tui` with a source build to see running and stopped containers on t
 | `v` / `V` on Mac | Start or request to stop the minic VM |
 | `q` | Quit the dashboard |
 
-The inventory shows health, CPU, and memory where Podman reports them. Logs refresh for the selected container. Quadlet and externally managed containers are view-only.
+The inventory shows health, CPU, and memory where Podman reports them. Resource sampling runs independently of inventory refresh. The Resources tab shows sample age and warns when readings may be stale. The Logs view follows the selected running container and shows recent output for stopped containers. Overview shows the last health probe when Podman reports one. Quadlet and externally managed containers are view-only. New minic containers display a project and service name, while Details retains the original IDs.
 
 ## Run your own project
 
