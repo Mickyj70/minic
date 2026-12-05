@@ -18,7 +18,7 @@ import (
 
 var version = "dev"
 
-const usage = "usage: minic [-f compose.yaml] [--timing] {doctor|up|down|ps|logs [--tail N] [service]|deploy|tui|vm start|vm stop|vm status|version}"
+const usage = "usage: minic [-f compose.yaml] [--timing] {doctor|up|down|ps|logs [--tail N] [--follow] [service]|deploy|tui|vm start|vm stop|vm status|version}"
 
 func run(ctx context.Context, b backend, args []string, out io.Writer) error {
 	flags := flag.NewFlagSet("minic", flag.ContinueOnError)
@@ -65,10 +65,12 @@ func run(ctx context.Context, b backend, args []string, out io.Writer) error {
 	subFlags.Usage = func() { fmt.Fprintln(out, usage) }
 	subFlags.StringVar(&file, "f", file, "Compose file")
 	tailLines := 200
+	follow := false
 	if command == "up" {
 		subFlags.BoolVar(&showTiming, "timing", showTiming, "report startup timings for up")
 	}
 	if command == "logs" {
+		subFlags.BoolVar(&follow, "follow", false, "follow logs for one service")
 		subFlags.IntVar(&tailLines, "tail", tailLines, "number of lines to show from the end of logs")
 	}
 	if err := subFlags.Parse(args[1:]); err != nil {
@@ -136,6 +138,24 @@ func run(ctx context.Context, b backend, args []string, out io.Writer) error {
 		if _, ok := p.Services[subArgs[0]]; !ok {
 			return fmt.Errorf("unknown service %q", subArgs[0])
 		}
+	}
+	if follow {
+		if len(subArgs) != 1 {
+			return errors.New("--follow requires one service name")
+		}
+		if b.mac {
+			info, err := b.machineInfo(ctx)
+			if err != nil {
+				return err
+			}
+			if !strings.EqualFold(info.State, "running") {
+				return errors.New("minic VM is stopped")
+			}
+		}
+		if err := b.checkEngine(ctx); err != nil {
+			return err
+		}
+		return b.followProjectLogs(ctx, p, subArgs[0], tailLines, out)
 	}
 	if b.mac {
 		release, err := lock("vm", command == "up")
