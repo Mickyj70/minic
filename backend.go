@@ -62,7 +62,7 @@ func podman(ctx context.Context, args ...string) (string, error) {
 			}
 		}
 	}
-	if ctx.Value(dashboardContextKey{}) == nil && (action == "pull" || action == "machine" && len(args) > 1 && args[1] == "init") {
+	if ctx.Value(dashboardContextKey{}) == nil && (action == "pull" || action == "build" || action == "machine" && len(args) > 1 && args[1] == "init") {
 		cmd.Stderr = io.MultiWriter(&stderr, os.Stderr)
 	}
 	output, err := cmd.Output()

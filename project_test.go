@@ -81,7 +81,7 @@ func TestDotEnv(t *testing.T) {
 
 func TestValidationBeforeVM(t *testing.T) {
 	cases := []struct{ name, field, message string }{
-		{"build", "build: .", "services.app.build"},
+		{"build-ssh", "build: {context: '.', ssh: ['default']}", "services.app.build.ssh"},
 		{"bind", "volumes: ['./host:/container']", "named mounts"},
 		{"long-port", "ports: [{target: 80, published: '8080'}]", "short syntax"},
 		{"random-port", "ports: ['80']", "fixed host:container"},

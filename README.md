@@ -83,13 +83,14 @@ Set `BACKEND_IMAGE` in your shell or the project's `.env`. Configure the applica
 | Compose field | Supported behavior |
 | --- | --- |
 | `image` | Pull missing images and reuse cached images. Pull an updated tag through Podman before running `up` to use the new image. |
+| `build` | Local image builds via `build: .` or `{ context, dockerfile, args, target }`. Run `minic build [service...]` or `minic up --build` to rebuild; `minic up` builds automatically when the image is missing. |
 | `command`, `environment` | Nonempty command overrides and single-line environment values. Shell variables take precedence over the project's `.env`. |
 | `ports` | Fixed short-form TCP or UDP mappings. Host bindings default to `127.0.0.1`. |
 | `volumes` | Declared named volumes using short-form mounts, with optional read-only access. |
 | `mem_limit` | Container memory limits through rootless Podman with cgroup v2. |
 | `healthcheck`, `depends_on` | Exec or shell health checks, service start ordering, and health-aware dependency waits. |
 
-minic supports one Compose file per command. Image builds, host bind mounts, custom networks, profiles, and Compose secrets are outside the supported subset. The canonical Compose file path identifies the project, so keep it stable to reuse its named volumes.
+minic supports one Compose file per command. Host bind mounts, custom networks, profiles, and Compose secrets are outside the supported subset. The canonical Compose file path identifies the project, so keep it stable to reuse its named volumes.
 
 ## Linux deployment
 

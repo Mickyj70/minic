@@ -18,7 +18,7 @@ import (
 
 var version = "dev"
 
-const usage = "usage: minic [-f compose.yaml] [--timing] {doctor|up|down|ps|logs [--tail N] [--follow] [service]|deploy|tui|vm start|vm stop|vm status|version}"
+const usage = "usage: minic [-f compose.yaml] [--timing] {doctor|build [service...]|up [--build]|down|ps|logs [--tail N] [--follow] [service]|deploy|tui|vm start|vm stop|vm status|version}"
 
 func run(ctx context.Context, b backend, args []string, out io.Writer) error {
 	flags := flag.NewFlagSet("minic", flag.ContinueOnError)
@@ -56,7 +56,7 @@ func run(ctx context.Context, b backend, args []string, out io.Writer) error {
 	}
 	command := args[0]
 	switch command {
-	case "doctor", "up", "down", "ps", "deploy", "logs", "tui":
+	case "doctor", "build", "up", "down", "ps", "deploy", "logs", "tui":
 	default:
 		return errors.New(usage)
 	}
@@ -66,8 +66,10 @@ func run(ctx context.Context, b backend, args []string, out io.Writer) error {
 	subFlags.StringVar(&file, "f", file, "Compose file")
 	tailLines := 200
 	follow := false
+	buildOnUp := false
 	if command == "up" {
 		subFlags.BoolVar(&showTiming, "timing", showTiming, "report startup timings for up")
+		subFlags.BoolVar(&buildOnUp, "build", false, "build images before starting containers")
 	}
 	if command == "logs" {
 		subFlags.BoolVar(&follow, "follow", false, "follow logs for one service")
@@ -83,7 +85,7 @@ func run(ctx context.Context, b backend, args []string, out io.Writer) error {
 	if command == "logs" && tailLines < 1 {
 		return errors.New("--tail must be at least 1")
 	}
-	if (command == "logs" && len(subArgs) > 1) || (command != "logs" && len(subArgs) > 0) {
+	if (command == "logs" && len(subArgs) > 1) || (command != "logs" && command != "build" && len(subArgs) > 0) {
 		return errors.New(usage)
 	}
 	if command == "tui" {
@@ -134,6 +136,17 @@ func run(ctx context.Context, b backend, args []string, out io.Writer) error {
 		fmt.Fprintf(out, "Project %s and Podman prerequisites checked.\n", p.id)
 		return nil
 	}
+	if command == "build" {
+		for _, name := range subArgs {
+			s, ok := p.Services[name]
+			if !ok {
+				return fmt.Errorf("unknown service %q", name)
+			}
+			if s.Build == nil {
+				return fmt.Errorf("service %q does not define a build", name)
+			}
+		}
+	}
 	if command == "logs" && len(subArgs) == 1 {
 		if _, ok := p.Services[subArgs[0]]; !ok {
 			return fmt.Errorf("unknown service %q", subArgs[0])
@@ -157,13 +170,14 @@ func run(ctx context.Context, b backend, args []string, out io.Writer) error {
 		}
 		return b.followProjectLogs(ctx, p, subArgs[0], tailLines, out)
 	}
+	needsVM := command == "up" || command == "build"
 	if b.mac {
-		release, err := lock("vm", command == "up")
+		release, err := lock("vm", needsVM)
 		if err != nil {
 			return err
 		}
 		defer release()
-		if command == "up" {
+		if needsVM {
 			vmStarted := time.Now()
 			err := b.startVM(ctx, 2, 2048)
 			if b.timing != nil {
@@ -186,7 +200,7 @@ func run(ctx context.Context, b backend, args []string, out io.Writer) error {
 			}
 		}
 	}
-	if !b.mac || command != "up" {
+	if !b.mac || !needsVM {
 		engineStarted := time.Now()
 		err := b.checkEngine(ctx)
 		if b.timing != nil {
@@ -201,7 +215,7 @@ func run(ctx context.Context, b backend, args []string, out io.Writer) error {
 		return err
 	}
 	defer release()
-	return runProject(ctx, b, p, command, subArgs, tailLines, out)
+	return runProject(ctx, b, p, command, subArgs, tailLines, buildOnUp, out)
 }
 
 type startupTiming struct {
@@ -216,13 +230,15 @@ func (t *startupTiming) report(out io.Writer) {
 		t.calls, t.podman.Round(time.Millisecond), t.health.Round(time.Millisecond))
 }
 
-func runProject(ctx context.Context, b backend, p *project, command string, args []string, tailLines int, out io.Writer) error {
+func runProject(ctx context.Context, b backend, p *project, command string, args []string, tailLines int, buildOnUp bool, out io.Writer) error {
 	switch command {
+	case "build":
+		return b.buildServices(ctx, p, args, out)
 	case "up":
 		if err := ensureInteractive(b, p); err != nil {
 			return err
 		}
-		if err := b.up(ctx, p); err != nil {
+		if err := b.upWithOptions(ctx, p, buildOnUp); err != nil {
 			return err
 		}
 		fmt.Fprintf(out, "Project %s started.\n", p.id)
