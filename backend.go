@@ -230,6 +230,8 @@ func isNotFound(err error, kind string) bool {
 		return strings.HasPrefix(message, "no container with name or id ")
 	case "network":
 		return strings.HasSuffix(message, "network not found")
+	case "volume":
+		return strings.HasSuffix(message, "volume not found")
 	}
 	return false
 }

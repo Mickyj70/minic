@@ -380,6 +380,10 @@ func (b backend) startService(ctx context.Context, p *project, name, imageID, ha
 }
 
 func (b backend) down(ctx context.Context, p *project) error {
+	return b.downWithOptions(ctx, p, false)
+}
+
+func (b backend) downWithOptions(ctx context.Context, p *project, removeVolumes bool) error {
 	current, err := b.containers(ctx, p)
 	if err != nil {
 		return err
@@ -409,9 +413,28 @@ func (b backend) down(ctx context.Context, p *project) error {
 		}
 	}
 	exists, err := b.owned(ctx, "network", p.network(), p.id)
-	if !exists || err != nil {
+	if err != nil {
 		return err
 	}
-	_, err = b.run(ctx, "network", "rm", p.network())
-	return err
+	if exists {
+		if _, err := b.run(ctx, "network", "rm", p.network()); err != nil {
+			return err
+		}
+	}
+	if removeVolumes {
+		for _, name := range sortedKeys(p.Volumes) {
+			vol := p.volume(name)
+			exists, err := b.owned(ctx, "volume", vol, p.id)
+			if err != nil {
+				return err
+			}
+			if !exists {
+				continue
+			}
+			if _, err := b.run(ctx, "volume", "rm", vol); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }

@@ -18,7 +18,7 @@ import (
 
 var version = "dev"
 
-const usage = "usage: minic [-f compose.yaml] [--timing] {doctor|build [service...]|up [--build]|down|ps|logs [--tail N] [--follow] [service]|exec [-T] [-u user] [-w dir] <service> <cmd...>|deploy|tui|vm start|vm stop|vm status|version}"
+const usage = "usage: minic [-f compose.yaml] [--timing] {doctor|build [service...]|up [--build]|down [-v|--volumes] [--stop-vm]|ps|logs [--tail N] [--follow] [service]|exec [-T] [-u user] [-w dir] <service> <cmd...>|deploy|tui|vm start|vm stop|vm status|version}"
 
 func run(ctx context.Context, b backend, args []string, out io.Writer) error {
 	flags := flag.NewFlagSet("minic", flag.ContinueOnError)
@@ -67,10 +67,17 @@ func run(ctx context.Context, b backend, args []string, out io.Writer) error {
 	tailLines := 200
 	follow := false
 	buildOnUp := false
+	removeVolumes := false
+	stopVM := false
 	var execOpts execOptions
 	if command == "up" {
 		subFlags.BoolVar(&showTiming, "timing", showTiming, "report startup timings for up")
 		subFlags.BoolVar(&buildOnUp, "build", false, "build images before starting containers")
+	}
+	if command == "down" {
+		subFlags.BoolVar(&removeVolumes, "v", false, "remove named volumes declared in the Compose file")
+		subFlags.BoolVar(&removeVolumes, "volumes", false, "remove named volumes declared in the Compose file")
+		subFlags.BoolVar(&stopVM, "stop-vm", false, "stop the macOS minic VM after tearing down if idle")
 	}
 	if command == "logs" {
 		subFlags.BoolVar(&follow, "follow", false, "follow logs for one service")
@@ -104,6 +111,9 @@ func run(ctx context.Context, b backend, args []string, out io.Writer) error {
 	}
 	if command == "deploy" && b.mac {
 		return errors.New("deploy is available on Linux")
+	}
+	if command == "down" && stopVM && !b.mac {
+		return errors.New("--stop-vm is only supported on macOS")
 	}
 	if showTiming {
 		timing := &startupTiming{started: time.Now()}
@@ -201,7 +211,7 @@ func run(ctx context.Context, b backend, args []string, out io.Writer) error {
 	}
 	needsVM := command == "up" || command == "build"
 	if b.mac {
-		release, err := lock("vm", needsVM)
+		release, err := lock("vm", needsVM || (command == "down" && stopVM))
 		if err != nil {
 			return err
 		}
@@ -244,7 +254,7 @@ func run(ctx context.Context, b backend, args []string, out io.Writer) error {
 		return err
 	}
 	defer release()
-	return runProject(ctx, b, p, command, subArgs, tailLines, buildOnUp, out)
+	return runProject(ctx, b, p, command, subArgs, tailLines, buildOnUp, removeVolumes, stopVM, out)
 }
 
 type startupTiming struct {
@@ -259,7 +269,7 @@ func (t *startupTiming) report(out io.Writer) {
 		t.calls, t.podman.Round(time.Millisecond), t.health.Round(time.Millisecond))
 }
 
-func runProject(ctx context.Context, b backend, p *project, command string, args []string, tailLines int, buildOnUp bool, out io.Writer) error {
+func runProject(ctx context.Context, b backend, p *project, command string, args []string, tailLines int, buildOnUp, removeVolumes, stopVM bool, out io.Writer) error {
 	switch command {
 	case "build":
 		return b.buildServices(ctx, p, args, out)
@@ -277,7 +287,21 @@ func runProject(ctx context.Context, b backend, p *project, command string, args
 				return err
 			}
 		}
-		return b.down(ctx, p)
+		if err := b.downWithOptions(ctx, p, removeVolumes); err != nil {
+			return err
+		}
+		if stopVM && b.mac {
+			active, err := b.run(ctx, "ps", "--format", "{{.Names}}")
+			if err != nil {
+				return err
+			}
+			if active != "" {
+				return errors.New("project stopped, but VM still has running containers; stop those projects or run minic vm stop --force")
+			}
+			_, err = b.execute(ctx, "machine", "stop", machine)
+			return err
+		}
+		return nil
 	case "ps":
 		rows, err := b.containers(ctx, p)
 		if err != nil {

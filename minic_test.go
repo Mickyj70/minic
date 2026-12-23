@@ -807,3 +807,103 @@ func TestBuildSupportAndUpBuild(t *testing.T) {
 		}
 	})
 }
+
+func TestDownVolumesAndStopVM(t *testing.T) {
+	path := fixture(t, `services:
+  db:
+    image: db:1
+    volumes:
+      - data:/var/lib/postgresql/data
+volumes:
+  data:
+`)
+	p, err := loadProject(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("down -v removes project volumes", func(t *testing.T) {
+		var removedVols []string
+		b := backend{mac: false, execute: func(_ context.Context, args ...string) (string, error) {
+			cmd := args[1:]
+			switch cmd[0] {
+			case "info":
+				return `{"Host":{"CgroupVersion":"v2","Security":{"Rootless":true}}}`, nil
+			case "ps":
+				return "[]", nil
+			case "network":
+				return "", errors.New("Error: no such network")
+			case "volume":
+				if cmd[1] == "inspect" {
+					return p.id, nil
+				}
+				if cmd[1] == "rm" {
+					removedVols = append(removedVols, cmd[2])
+					return "", nil
+				}
+			}
+			t.Fatalf("unexpected podman call: %v", args)
+			return "", nil
+		}}
+
+		if err := run(t.Context(), b, []string{"-f", path, "down", "-v"}, &bytes.Buffer{}); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(removedVols, []string{p.volume("data")}) {
+			t.Fatalf("removedVols=%v want %v", removedVols, []string{p.volume("data")})
+		}
+	})
+
+	t.Run("down --stop-vm rejected on linux", func(t *testing.T) {
+		b := backend{mac: false, execute: func(context.Context, ...string) (string, error) {
+			t.Fatal("called backend on linux --stop-vm")
+			return "", nil
+		}}
+		err := run(t.Context(), b, []string{"-f", path, "down", "--stop-vm"}, &bytes.Buffer{})
+		if err == nil || !strings.Contains(err.Error(), "only supported on macOS") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("down --stop-vm stops idle VM and refuses when busy", func(t *testing.T) {
+		active := ""
+		stopped := false
+		b := backend{mac: true, execute: func(_ context.Context, args ...string) (string, error) {
+			if args[0] == "machine" && args[1] == "inspect" {
+				return `[{"Name":"minic","State":"running","Rootful":false}]`, nil
+			}
+			if args[0] == "machine" && args[1] == "stop" {
+				stopped = true
+				return "", nil
+			}
+			cmd := args[2:]
+			switch cmd[0] {
+			case "info":
+				return `{"Host":{"CgroupVersion":"v2","Security":{"Rootless":true}}}`, nil
+			case "ps":
+				if slices.Contains(cmd, "--all") {
+					return "[]", nil
+				}
+				return active, nil
+			case "network":
+				return "", errors.New("Error: no such network")
+			}
+			t.Fatalf("unexpected podman call: %v", args)
+			return "", nil
+		}}
+
+		if err := run(t.Context(), b, []string{"-f", path, "down", "--stop-vm"}, &bytes.Buffer{}); err != nil {
+			t.Fatal(err)
+		}
+		if !stopped {
+			t.Fatal("expected machine stop to be called")
+		}
+
+		active = "other-project-app"
+		stopped = false
+		err := run(t.Context(), b, []string{"-f", path, "down", "--stop-vm"}, &bytes.Buffer{})
+		if err == nil || !strings.Contains(err.Error(), "still has running containers") || stopped {
+			t.Fatalf("expected busy VM error without stop, got err=%v stopped=%v", err, stopped)
+		}
+	})
+}
