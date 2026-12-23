@@ -18,7 +18,7 @@ import (
 
 var version = "dev"
 
-const usage = "usage: minic [-f compose.yaml] [--timing] {doctor|build [service...]|up [--build]|down|ps|logs [--tail N] [--follow] [service]|deploy|tui|vm start|vm stop|vm status|version}"
+const usage = "usage: minic [-f compose.yaml] [--timing] {doctor|build [service...]|up [--build]|down|ps|logs [--tail N] [--follow] [service]|exec [-T] [-u user] [-w dir] <service> <cmd...>|deploy|tui|vm start|vm stop|vm status|version}"
 
 func run(ctx context.Context, b backend, args []string, out io.Writer) error {
 	flags := flag.NewFlagSet("minic", flag.ContinueOnError)
@@ -56,7 +56,7 @@ func run(ctx context.Context, b backend, args []string, out io.Writer) error {
 	}
 	command := args[0]
 	switch command {
-	case "doctor", "build", "up", "down", "ps", "deploy", "logs", "tui":
+	case "doctor", "build", "up", "down", "ps", "deploy", "logs", "exec", "tui":
 	default:
 		return errors.New(usage)
 	}
@@ -67,6 +67,7 @@ func run(ctx context.Context, b backend, args []string, out io.Writer) error {
 	tailLines := 200
 	follow := false
 	buildOnUp := false
+	var execOpts execOptions
 	if command == "up" {
 		subFlags.BoolVar(&showTiming, "timing", showTiming, "report startup timings for up")
 		subFlags.BoolVar(&buildOnUp, "build", false, "build images before starting containers")
@@ -74,6 +75,13 @@ func run(ctx context.Context, b backend, args []string, out io.Writer) error {
 	if command == "logs" {
 		subFlags.BoolVar(&follow, "follow", false, "follow logs for one service")
 		subFlags.IntVar(&tailLines, "tail", tailLines, "number of lines to show from the end of logs")
+	}
+	if command == "exec" {
+		subFlags.BoolVar(&execOpts.noTTY, "T", false, "disable pseudo-TTY allocation")
+		subFlags.StringVar(&execOpts.user, "u", "", "run command as this user")
+		subFlags.StringVar(&execOpts.user, "user", "", "run command as this user")
+		subFlags.StringVar(&execOpts.workdir, "w", "", "working directory inside the container")
+		subFlags.StringVar(&execOpts.workdir, "workdir", "", "working directory inside the container")
 	}
 	if err := subFlags.Parse(args[1:]); err != nil {
 		return err
@@ -85,7 +93,10 @@ func run(ctx context.Context, b backend, args []string, out io.Writer) error {
 	if command == "logs" && tailLines < 1 {
 		return errors.New("--tail must be at least 1")
 	}
-	if (command == "logs" && len(subArgs) > 1) || (command != "logs" && command != "build" && len(subArgs) > 0) {
+	if command == "exec" && len(subArgs) < 2 {
+		return errors.New("exec requires a service and command")
+	}
+	if (command == "logs" && len(subArgs) > 1) || (command != "logs" && command != "build" && command != "exec" && len(subArgs) > 0) {
 		return errors.New(usage)
 	}
 	if command == "tui" {
@@ -151,6 +162,24 @@ func run(ctx context.Context, b backend, args []string, out io.Writer) error {
 		if _, ok := p.Services[subArgs[0]]; !ok {
 			return fmt.Errorf("unknown service %q", subArgs[0])
 		}
+	}
+	if command == "exec" {
+		if _, ok := p.Services[subArgs[0]]; !ok {
+			return fmt.Errorf("unknown service %q", subArgs[0])
+		}
+		if b.mac {
+			info, err := b.machineInfo(ctx)
+			if err != nil {
+				return err
+			}
+			if !strings.EqualFold(info.State, "running") {
+				return errors.New("minic VM is stopped")
+			}
+		}
+		if err := b.checkEngine(ctx); err != nil {
+			return err
+		}
+		return b.execService(ctx, p, subArgs[0], subArgs[1:], execOpts, os.Stdin, out, os.Stderr)
 	}
 	if follow {
 		if len(subArgs) != 1 {
