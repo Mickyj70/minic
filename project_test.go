@@ -114,6 +114,41 @@ func TestProjectIdentity(t *testing.T) {
 	if a.id == b.id || a.container("app") == b.container("app") {
 		t.Fatal("project collision")
 	}
+
+	// Unnamed project in a readable directory uses <slug>-<short-hash>.
+	namedDir := filepath.Join(t.TempDir(), "My App")
+	if err := os.MkdirAll(namedDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	unnamedPath := filepath.Join(namedDir, "compose.yaml")
+	if err := os.WriteFile(unnamedPath, []byte(config), 0600); err != nil {
+		t.Fatal(err)
+	}
+	unnamed, err := loadProject(t.Context(), unnamedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(unnamed.id, "my-app-") {
+		t.Fatalf("expected readable slug prefix, got %q", unnamed.id)
+	}
+
+	// Explicit name: in compose.yaml is honored directly and remains stable across directories.
+	explicitA, err := loadProject(t.Context(), fixture(t, "name: fundar\n"+config))
+	if err != nil {
+		t.Fatal(err)
+	}
+	explicitB, err := loadProject(t.Context(), fixture(t, "name: fundar\n"+config))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if explicitA.id != "fundar" || explicitA.container("app") != "fundar-app" || explicitA.id != explicitB.id {
+		t.Fatalf("unexpected explicit project id: a=%q b=%q", explicitA.id, explicitB.id)
+	}
+
+	// Invalid explicit name is rejected.
+	if _, err := loadProject(t.Context(), fixture(t, "name: 'bad name!'\n"+config)); err == nil || !strings.Contains(err.Error(), "invalid project name") {
+		t.Fatalf("expected invalid project name error, got %v", err)
+	}
 }
 
 func TestResumeAfterInterruptedStart(t *testing.T) {

@@ -19,7 +19,24 @@ import (
 	"go.yaml.in/yaml/v4"
 )
 
-var component = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$`)
+var (
+	component      = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$`)
+	projectNamePat = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$`)
+	nonSlugChars   = regexp.MustCompile(`[^a-z0-9_-]+`)
+)
+
+func projectSlug(name string) string {
+	s := strings.ToLower(strings.TrimSpace(name))
+	s = nonSlugChars.ReplaceAllString(s, "-")
+	s = strings.Trim(s, "-_")
+	if len(s) > 32 {
+		s = strings.TrimRight(s[:32], "-_")
+	}
+	if s == "" || !((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= '0' && s[0] <= '9')) {
+		return "minic"
+	}
+	return s
+}
 
 type project struct {
 	*types.Project
@@ -118,7 +135,18 @@ func loadProject(ctx context.Context, path string) (*project, error) {
 
 	dir := filepath.Dir(abs)
 	hash := sha256.Sum256([]byte(abs))
-	id := fmt.Sprintf("minic-%x", hash[:8])
+	displayName := filepath.Base(dir)
+	var id string
+	if rawName, exists := raw["name"]; exists && rawName != nil {
+		name, ok := rawName.(string)
+		if !ok || !projectNamePat.MatchString(name) {
+			return nil, fmt.Errorf("invalid project name %v", rawName)
+		}
+		id = strings.ToLower(name)
+		displayName = name
+	} else {
+		id = fmt.Sprintf("%s-%x", projectSlug(displayName), hash[:4])
+	}
 	opts, err := cli.NewProjectOptions([]string{abs}, cli.WithWorkingDirectory(dir), cli.WithName(id),
 		cli.WithOsEnv, cli.WithEnvFiles(), cli.WithDotEnv)
 	if err != nil {
@@ -127,10 +155,6 @@ func loadProject(ctx context.Context, path string) (*project, error) {
 	model, err := opts.LoadProject(ctx)
 	if err != nil {
 		return nil, err
-	}
-	displayName := filepath.Base(dir)
-	if name, _ := raw["name"].(string); component.MatchString(name) {
-		displayName = name
 	}
 	p := &project{Project: model, id: id, displayName: displayName}
 	if len(p.Services) == 0 {

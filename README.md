@@ -90,7 +90,7 @@ Set `BACKEND_IMAGE` in your shell or the project's `.env`. Configure the applica
 | `mem_limit` | Container memory limits through rootless Podman with cgroup v2. |
 | `healthcheck`, `depends_on` | Exec or shell health checks, service start ordering, and health-aware dependency waits. |
 
-minic supports one Compose file per command. Host bind mounts, custom networks, profiles, and Compose secrets are outside the supported subset. The canonical Compose file path identifies the project, so keep it stable to reuse its named volumes.
+minic supports one Compose file per command. Host bind mounts, custom networks, profiles, and Compose secrets are outside the supported subset. Set top-level `name:` in `compose.yaml` for a stable, human-readable project and container prefix (for example `fundar-db`); otherwise minic derives `<directory>-<short-hash>` from the canonical Compose file path.
 
 ## Linux deployment
 
