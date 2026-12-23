@@ -52,8 +52,19 @@ func validateSubset(raw map[string]any) error {
 	for name, value := range services {
 		service, _ := value.(map[string]any)
 		prefix := "services." + name + "."
-		if err := keys(service, prefix, "image", "command", "environment", "ports", "volumes", "mem_limit", "healthcheck", "depends_on"); err != nil {
+		if err := keys(service, prefix, "image", "build", "command", "environment", "ports", "volumes", "mem_limit", "healthcheck", "depends_on"); err != nil {
 			return err
+		}
+		if buildVal, ok := service["build"]; ok && buildVal != nil {
+			if _, short := buildVal.(string); !short {
+				buildCfg, mapping := buildVal.(map[string]any)
+				if !mapping {
+					return fmt.Errorf("%sbuild must be a path or mapping", prefix)
+				}
+				if err := keys(buildCfg, prefix+"build.", "context", "dockerfile", "args", "target"); err != nil {
+					return err
+				}
+			}
 		}
 		for _, field := range []string{"ports", "volumes"} {
 			entries, _ := service[field].([]any)
@@ -131,8 +142,35 @@ func loadProject(ctx context.Context, path string) (*project, error) {
 		}
 	}
 	for name, service := range p.Services {
-		if !component.MatchString(name) || service.Image == "" || strings.HasPrefix(service.Image, "-") {
-			return nil, fmt.Errorf("service %q must have a valid name and image", name)
+		if !component.MatchString(name) {
+			return nil, fmt.Errorf("service %q has an invalid name", name)
+		}
+		if service.Image == "" && service.Build == nil {
+			return nil, fmt.Errorf("service %q must define an image or build", name)
+		}
+		if strings.HasPrefix(service.Image, "-") {
+			return nil, fmt.Errorf("service %q has an invalid image", name)
+		}
+		if service.Build != nil {
+			if service.Build.Context == "" || strings.HasPrefix(service.Build.Context, "-") {
+				return nil, fmt.Errorf("service %s: build requires a valid context path", name)
+			}
+			if strings.HasPrefix(service.Build.Dockerfile, "-") {
+				return nil, fmt.Errorf("service %s: invalid build dockerfile", name)
+			}
+			if strings.HasPrefix(service.Build.Target, "-") {
+				return nil, fmt.Errorf("service %s: invalid build target", name)
+			}
+			for _, key := range sortedKeys(service.Build.Args) {
+				value := service.Build.Args[key]
+				if value != nil && strings.ContainsAny(*value, "\r\n\x00") {
+					return nil, fmt.Errorf("service %s: build arg %s must be a single line without NUL bytes", name, key)
+				}
+			}
+			if service.Image == "" {
+				service.Image = p.defaultImage(name)
+				p.Services[name] = service
+			}
 		}
 		for _, key := range sortedKeys(service.Environment) {
 			value := service.Environment[key]
@@ -220,8 +258,11 @@ func sortedKeys[V any](m map[string]V) []string {
 }
 
 func (p *project) container(name string) string { return p.id + "-" + name }
-func (p *project) volume(name string) string    { return p.id + "-vol-" + name }
-func (p *project) network() string              { return p.id + "-net" }
+func (p *project) defaultImage(name string) string {
+	return "localhost/" + p.container(name) + ":latest"
+}
+func (p *project) volume(name string) string { return p.id + "-vol-" + name }
+func (p *project) network() string           { return p.id + "-net" }
 
 func healthDisabled(h *types.HealthCheckConfig) bool {
 	return h != nil && (h.Disable || (len(h.Test) > 0 && h.Test[0] == "NONE"))

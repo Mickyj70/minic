@@ -5,8 +5,10 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -144,6 +146,87 @@ func (b backend) image(ctx context.Context, image string) (string, error) {
 	return b.run(ctx, "image", "inspect", "--format", "{{.Id}}", image)
 }
 
+func (b backend) buildImage(ctx context.Context, image string, build *types.BuildConfig) (string, error) {
+	args := []string{"build", "-t", image}
+	if build.Dockerfile != "" {
+		dockerfile := build.Dockerfile
+		if !filepath.IsAbs(dockerfile) {
+			dockerfile = filepath.Join(build.Context, dockerfile)
+		}
+		args = append(args, "-f", dockerfile)
+	}
+	if build.Target != "" {
+		args = append(args, "--target", build.Target)
+	}
+	for _, key := range sortedKeys(build.Args) {
+		if val := build.Args[key]; val != nil {
+			args = append(args, "--build-arg", key+"="+*val)
+		} else {
+			args = append(args, "--build-arg", key)
+		}
+	}
+	args = append(args, build.Context)
+	if _, err := b.run(ctx, args...); err != nil {
+		return "", err
+	}
+	return b.run(ctx, "image", "inspect", "--format", "{{.Id}}", image)
+}
+
+func (b backend) ensureServiceImage(ctx context.Context, s types.ServiceConfig, forceBuild bool) (string, error) {
+	if s.Build != nil {
+		if forceBuild {
+			return b.buildImage(ctx, s.Image, s.Build)
+		}
+		id, err := b.run(ctx, "image", "inspect", "--format", "{{.Id}}", s.Image)
+		if err == nil {
+			return id, nil
+		}
+		if !isNotFound(err, "image") {
+			return "", err
+		}
+		return b.buildImage(ctx, s.Image, s.Build)
+	}
+	return b.image(ctx, s.Image)
+}
+
+func (b backend) buildServices(ctx context.Context, p *project, targets []string, out io.Writer) error {
+	var names []string
+	if len(targets) == 0 {
+		for _, name := range p.order {
+			if p.Services[name].Build != nil {
+				names = append(names, name)
+			}
+		}
+		if len(names) == 0 {
+			fmt.Fprintf(out, "Project %s has no buildable services.\n", p.id)
+			return nil
+		}
+	} else {
+		seen := map[string]bool{}
+		for _, name := range targets {
+			s, ok := p.Services[name]
+			if !ok {
+				return fmt.Errorf("unknown service %q", name)
+			}
+			if s.Build == nil {
+				return fmt.Errorf("service %q does not define a build", name)
+			}
+			if !seen[name] {
+				seen[name] = true
+				names = append(names, name)
+			}
+		}
+	}
+	for _, name := range names {
+		s := p.Services[name]
+		if _, err := b.buildImage(ctx, s.Image, s.Build); err != nil {
+			return fmt.Errorf("service %s build: %w", name, err)
+		}
+		fmt.Fprintf(out, "Built %s (%s).\n", name, s.Image)
+	}
+	return nil
+}
+
 func (b backend) waitHealthy(ctx context.Context, name string, timeout time.Duration) error {
 	if b.timing != nil {
 		started := time.Now()
@@ -192,6 +275,10 @@ func (b backend) removeContainer(ctx context.Context, name string) error {
 }
 
 func (b backend) up(ctx context.Context, p *project) error {
+	return b.upWithOptions(ctx, p, false)
+}
+
+func (b backend) upWithOptions(ctx context.Context, p *project, forceBuild bool) error {
 	current, err := b.containers(ctx, p)
 	if err != nil {
 		return err
@@ -205,15 +292,19 @@ func (b backend) up(ctx context.Context, p *project) error {
 		existing[name] = c
 	}
 	images := map[string]string{}
+	built := map[string]bool{}
 	hashes := map[string]string{}
 	for _, name := range p.order {
 		s := p.Services[name]
-		if imageID := images[s.Image]; imageID == "" {
-			id, err := b.image(ctx, s.Image)
+		if imageID := images[s.Image]; imageID == "" || (forceBuild && s.Build != nil && !built[s.Image]) {
+			id, err := b.ensureServiceImage(ctx, s, forceBuild)
 			if err != nil {
 				return fmt.Errorf("service %s image: %w", name, err)
 			}
 			images[s.Image] = id
+			if s.Build != nil {
+				built[s.Image] = true
+			}
 		}
 		encoded, err := json.Marshal([]any{s, images[s.Image]})
 		if err != nil {

@@ -653,3 +653,157 @@ func TestActivateQuadletsRollsBack(t *testing.T) {
 		})
 	}
 }
+
+func TestBuildSupportAndUpBuild(t *testing.T) {
+	t.Run("short build assigns default image", func(t *testing.T) {
+		path := fixture(t, "services:\n  app:\n    build: .\n")
+		p, err := loadProject(t.Context(), path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := p.Services["app"].Image; got != p.defaultImage("app") {
+			t.Fatalf("got default image %q, want %q", got, p.defaultImage("app"))
+		}
+		if p.Services["app"].Build == nil || p.Services["app"].Build.Context == "" {
+			t.Fatalf("expected resolved build context, got %+v", p.Services["app"].Build)
+		}
+	})
+
+	t.Run("long build options and minic build command", func(t *testing.T) {
+		t.Setenv("EMPTY_ARG", "from-env")
+		path := fixture(t, `services:
+  db:
+    image: docker.io/library/postgres:17-alpine
+  app:
+    image: localhost/my-app:dev
+    build:
+      context: .
+      dockerfile: Dockerfile.dev
+      target: runtime
+      args:
+        NODE_ENV: production
+        EMPTY_ARG:
+`)
+		var builtArgs []string
+		b := backend{mac: false, execute: func(_ context.Context, args ...string) (string, error) {
+			cmd := args[1:]
+			switch cmd[0] {
+			case "info":
+				return `{"Host":{"CgroupVersion":"v2","Security":{"Rootless":true}}}`, nil
+			case "build":
+				builtArgs = slices.Clone(cmd)
+				return "", nil
+			case "image":
+				return "sha256:built1", nil
+			}
+			t.Fatalf("unexpected podman call: %v", args)
+			return "", nil
+		}}
+
+		// Reject building a non-buildable service before touching podman.
+		if err := run(t.Context(), b, []string{"-f", path, "build", "db"}, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "does not define a build") {
+			t.Fatalf("expected non-buildable error, got %v", err)
+		}
+
+		var out bytes.Buffer
+		if err := run(t.Context(), b, []string{"-f", path, "build"}, &out); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(out.String(), "Built app (localhost/my-app:dev).") {
+			t.Fatalf("unexpected output: %q", out.String())
+		}
+		joined := strings.Join(builtArgs, " ")
+		if !strings.Contains(joined, "build -t localhost/my-app:dev") ||
+			!strings.Contains(joined, "Dockerfile.dev") ||
+			!strings.Contains(joined, "--target runtime") ||
+			!strings.Contains(joined, "--build-arg NODE_ENV=production") ||
+			!strings.Contains(joined, "--build-arg EMPTY_ARG=from-env") {
+			t.Fatalf("unexpected build args: %v", builtArgs)
+		}
+	})
+
+	t.Run("up builds missing image and --build forces rebuild", func(t *testing.T) {
+		path := fixture(t, `services:
+  app:
+    image: localhost/app:local
+    build: .
+`)
+		p, err := loadProject(t.Context(), path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		builds, runs, removes := 0, 0, 0
+		var running []container
+		var capturedHash string
+		b := backend{mac: false, execute: func(_ context.Context, args ...string) (string, error) {
+			cmd := args[1:]
+			switch cmd[0] {
+			case "info":
+				return `{"Host":{"CgroupVersion":"v2","Security":{"Rootless":true}}}`, nil
+			case "ps":
+				data, _ := json.Marshal(running)
+				return string(data), nil
+			case "image":
+				if builds == 0 {
+					return "", errors.New("podman image: exit status 125: Error: image not known")
+				}
+				return fmt.Sprintf("sha256:build%d", builds), nil
+			case "build":
+				builds++
+				return "", nil
+			case "container":
+				return "", errors.New("Error: no such container")
+			case "network":
+				if cmd[1] == "inspect" {
+					return p.id, nil
+				}
+				return "", nil
+			case "run":
+				runs++
+				for i, a := range cmd {
+					if a == "--label" && i+1 < len(cmd) && strings.HasPrefix(cmd[i+1], hashLabel+"=") {
+						capturedHash = strings.TrimPrefix(cmd[i+1], hashLabel+"=")
+					}
+				}
+				running = []container{{
+					Names:  []string{p.container("app")},
+					Labels: map[string]string{owner: p.id, serviceLabel: "app", hashLabel: capturedHash},
+					State:  "running",
+				}}
+				return "cid", nil
+			case "stop":
+				return "", nil
+			case "rm":
+				removes++
+				running = nil
+				return "", nil
+			}
+			t.Fatalf("unexpected podman call: %v", args)
+			return "", nil
+		}}
+
+		// First up builds missing image automatically.
+		if err := run(t.Context(), b, []string{"-f", path, "up"}, &bytes.Buffer{}); err != nil {
+			t.Fatal(err)
+		}
+		if builds != 1 || runs != 1 {
+			t.Fatalf("first up: builds=%d runs=%d", builds, runs)
+		}
+
+		// Second up without --build reuses existing image and container.
+		if err := run(t.Context(), b, []string{"-f", path, "up"}, &bytes.Buffer{}); err != nil {
+			t.Fatal(err)
+		}
+		if builds != 1 || runs != 1 || removes != 0 {
+			t.Fatalf("second up: builds=%d runs=%d removes=%d", builds, runs, removes)
+		}
+
+		// Third up with --build rebuilds image and replaces container due to new image ID.
+		if err := run(t.Context(), b, []string{"-f", path, "up", "--build"}, &bytes.Buffer{}); err != nil {
+			t.Fatal(err)
+		}
+		if builds != 2 || removes != 1 || runs != 2 {
+			t.Fatalf("up --build: builds=%d removes=%d runs=%d", builds, removes, runs)
+		}
+	})
+}

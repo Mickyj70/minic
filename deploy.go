@@ -208,7 +208,7 @@ func deploy(ctx context.Context, b backend, p *project, out io.Writer) error {
 	for _, name := range p.order {
 		s := p.Services[name]
 		if images[s.Image] == "" {
-			id, err := b.image(ctx, s.Image)
+			id, err := b.ensureServiceImage(ctx, s, false)
 			if err != nil {
 				return fmt.Errorf("service %s image: %w", name, err)
 			}
