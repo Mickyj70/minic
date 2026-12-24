@@ -2,7 +2,7 @@
 
 Run and manage Compose projects with rootless Podman. minic starts a Linux VM on demand on Apple Silicon Macs and runs directly on Linux. Use it to bring up an app and database, inspect their containers in the terminal, or deploy them as services on a Linux host.
 
-minic is an early preview. [v0.2.0](https://github.com/Mickyj70/minic/releases/tag/v0.2.0) includes the terminal dashboard and is available through Homebrew on Apple Silicon.
+minic is an early preview. [v0.3.0](https://github.com/Mickyj70/minic/releases/tag/v0.3.0) adds Compose `build:` support, `minic exec`, `minic down -v/--stop-vm`, and human-readable project names, and is available through Homebrew on Apple Silicon.
 
 [Installation](#installation) · [Quickstart](#quickstart) · [Terminal dashboard](#terminal-dashboard) · [Contributing](#contributing)
 
