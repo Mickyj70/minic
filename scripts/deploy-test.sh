@@ -27,9 +27,12 @@ if [[ ! -f $project || ! -f $destination ]]; then
 fi
 unset APP_PORT POSTGRES_PASSWORD
 project_id() {
-    local hash
+    local dir slug hash
+    dir=$(basename "$(dirname "$1")")
+    slug=$(printf %s "$dir" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9_-]+/-/g; s/^[-_]+//; s/[-_]+$//' | cut -c1-32 | sed -E 's/[-_]+$//')
+    if [[ -z $slug || ! $slug =~ ^[a-z0-9] ]]; then slug=minic; fi
     hash=$(printf %s "$1" | sha256sum)
-    printf 'minic-%s' "${hash:0:16}"
+    printf '%s-%s' "$slug" "${hash:0:8}"
 }
 id=$(project_id "$project")
 destination_id=$(project_id "$destination")
