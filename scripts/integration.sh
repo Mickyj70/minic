@@ -19,14 +19,17 @@ cp "$project" "$second"
 
 # Compute identifiers from the same canonical filesystem paths used by minic.
 project_id() {
-    local path hash
+    local path dir slug hash
     path="$(cd "$(dirname "$1")" && pwd -P)/$(basename "$1")"
+    dir=$(basename "$(dirname "$path")")
+    slug=$(printf %s "$dir" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9_-]+/-/g; s/^[-_]+//; s/[-_]+$//' | cut -c1-32 | sed -E 's/[-_]+$//')
+    if [[ -z $slug || ! $slug =~ ^[a-z0-9] ]]; then slug=minic; fi
     if [[ $(uname -s) == Linux ]]; then
         hash=$(printf %s "$path" | sha256sum)
     else
         hash=$(printf %s "$path" | shasum -a 256)
     fi
-    printf 'minic-%s' "${hash:0:16}"
+    printf '%s-%s' "$slug" "${hash:0:8}"
 }
 id=$(project_id "$project")
 other_id=$(project_id "$second")

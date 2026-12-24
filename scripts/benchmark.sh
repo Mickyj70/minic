@@ -36,12 +36,15 @@ sed 's/\${APP_PORT:-18080}:8080/127.0.0.1:${APP_PORT:-18080}:8080/' "$sample" > 
 export APP_PORT="$port"
 export POSTGRES_PASSWORD=minic-local-demo
 project=$(cd "$work" && pwd -P)/compose.yaml
+dir=$(basename "$(dirname "$project")")
+slug=$(printf %s "$dir" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9_-]+/-/g; s/^[-_]+//; s/[-_]+$//' | cut -c1-32 | sed -E 's/[-_]+$//')
+if [[ -z $slug || ! $slug =~ ^[a-z0-9] ]]; then slug=minic; fi
 if [[ $platform == Linux ]]; then
     hash=$(printf %s "$project" | sha256sum)
 else
     hash=$(printf %s "$project" | shasum -a 256)
 fi
-project_id=minic-${hash:0:16}
+project_id=$slug-${hash:0:8}
 baseline=benchmark-${hash:0:16}
 sampler=
 cleanup() {
