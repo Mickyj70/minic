@@ -122,6 +122,10 @@ func lock(name string, exclusive bool) (func(), error) {
 type machineInfo struct {
 	Name, State string
 	Rootful     bool
+	Resources   struct {
+		CPUs   int
+		Memory int
+	}
 }
 
 func (b backend) machineInfo(ctx context.Context) (machineInfo, error) {

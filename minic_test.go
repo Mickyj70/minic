@@ -1037,3 +1037,81 @@ func TestQualifyImageAndPull(t *testing.T) {
 		t.Fatalf("pulled=%q id=%q", pulled, id)
 	}
 }
+
+func TestDoctorDetailedOutput(t *testing.T) {
+	path := fixture(t, `name: demo
+services:
+  db:
+    image: docker.io/library/postgres:17-alpine
+  app:
+    build: .
+    image: localhost/demo-app:local
+`)
+
+	t.Run("macOS running VM reports resources and image cache status", func(t *testing.T) {
+		if runtime.GOARCH != "arm64" {
+			t.Skip("macOS doctor test requires arm64")
+		}
+		b := backend{mac: true, execute: func(_ context.Context, args ...string) (string, error) {
+			switch args[0] {
+			case "--version":
+				return "podman version 5.0", nil
+			case "machine":
+				return `[{"Name":"minic","State":"running","Rootful":false,"Resources":{"CPUs":1,"Memory":1024}}]`, nil
+			case "--connection":
+				switch args[2] {
+				case "info":
+					return `{"Host":{"CgroupVersion":"v2","Security":{"Rootless":true}}}`, nil
+				case "image":
+					if args[len(args)-1] == "docker.io/library/postgres:17-alpine" {
+						return "sha256:pg", nil
+					}
+					return "", errors.New("Error: image not known")
+				}
+			}
+			t.Fatalf("unexpected podman call: %v", args)
+			return "", nil
+		}}
+
+		var out bytes.Buffer
+		if err := run(t.Context(), b, []string{"-f", path, "doctor"}, &out); err != nil {
+			t.Fatal(err)
+		}
+		got := out.String()
+		for _, want := range []string{
+			"Project demo and Podman prerequisites checked.",
+			"VM: minic (running, 1 vCPU, 1024 MiB)",
+			"Engine: rootless Podman (cgroup v2)",
+			"Service db: docker.io/library/postgres:17-alpine [cached]",
+			"Service app: localhost/demo-app:local [missing (will build)]",
+		} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("expected %q in doctor output:\n%s", want, got)
+			}
+		}
+	})
+
+	t.Run("macOS stopped VM reports state without probing engine", func(t *testing.T) {
+		if runtime.GOARCH != "arm64" {
+			t.Skip("macOS doctor test requires arm64")
+		}
+		b := backend{mac: true, execute: func(_ context.Context, args ...string) (string, error) {
+			switch args[0] {
+			case "--version":
+				return "podman version 5.0", nil
+			case "machine":
+				return `[{"Name":"minic","State":"stopped","Rootful":false,"Resources":{"CPUs":2,"Memory":2048}}]`, nil
+			}
+			t.Fatalf("unexpected podman call for stopped VM: %v", args)
+			return "", nil
+		}}
+
+		var out bytes.Buffer
+		if err := run(t.Context(), b, []string{"-f", path, "doctor"}, &out); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(out.String(), "VM: minic (stopped, 2 vCPU, 2048 MiB)") {
+			t.Fatalf("unexpected output:\n%s", out.String())
+		}
+	})
+}
