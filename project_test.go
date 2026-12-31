@@ -82,7 +82,7 @@ func TestDotEnv(t *testing.T) {
 func TestValidationBeforeVM(t *testing.T) {
 	cases := []struct{ name, field, message string }{
 		{"build-ssh", "build: {context: '.', ssh: ['default']}", "services.app.build.ssh"},
-		{"bind", "volumes: ['./host:/container']", "named mounts"},
+		{"anon-volume", "volumes: ['/container']", "named or bind mounts"},
 		{"long-port", "ports: [{target: 80, published: '8080'}]", "short syntax"},
 		{"random-port", "ports: ['80']", "fixed host:container"},
 	}
@@ -256,4 +256,34 @@ func TestEnvFileSupport(t *testing.T) {
 			t.Fatal("expected error for missing required env_file")
 		}
 	})
+}
+
+func TestBindMounts(t *testing.T) {
+	path := fixture(t, `services:
+  db:
+    image: docker.io/library/postgres:17-alpine
+    volumes:
+      - data:/var/lib/postgresql/data
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+      - ./extra:/mnt/extra
+volumes:
+  data:
+`)
+	p, err := loadProject(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, err := filepath.EvalSymlinks(filepath.Dir(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := strings.Join(serviceOptions(p, p.Services["db"]), " ")
+	wantNamed := "--volume " + p.volume("data") + ":/var/lib/postgresql/data"
+	wantRO := "--volume " + filepath.Join(dir, "init.sql") + ":/docker-entrypoint-initdb.d/init.sql:ro"
+	wantRW := "--volume " + filepath.Join(dir, "extra") + ":/mnt/extra"
+	for _, want := range []string{wantNamed, wantRO, wantRW} {
+		if !strings.Contains(opts, want) {
+			t.Fatalf("expected %q in serviceOptions: %s", want, opts)
+		}
+	}
 }
