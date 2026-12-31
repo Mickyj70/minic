@@ -187,3 +187,73 @@ func TestResumeAfterInterruptedStart(t *testing.T) {
 		t.Fatalf("got %d runs and %d starts", runs, starts)
 	}
 }
+
+func TestEnvFileSupport(t *testing.T) {
+	t.Run("loads env_file list with precedence and optional missing file", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "base.env"), []byte("APP_MODE=base\nSHARED=from-base\nONLY_BASE=1\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "override.env"), []byte("SHARED=from-override\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		composePath := filepath.Join(dir, "compose.yaml")
+		cfg := `services:
+  app:
+    image: docker.io/library/nginx:alpine
+    env_file:
+      - base.env
+      - override.env
+      - path: optional.env
+        required: false
+    environment:
+      APP_MODE: from-env
+`
+		if err := os.WriteFile(composePath, []byte(cfg), 0600); err != nil {
+			t.Fatal(err)
+		}
+		p, err := loadProject(t.Context(), composePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		env := p.Services["app"].Environment
+		if env["APP_MODE"] == nil || *env["APP_MODE"] != "from-env" {
+			t.Fatalf("expected environment to override env_file, got %v", env["APP_MODE"])
+		}
+		if env["SHARED"] == nil || *env["SHARED"] != "from-override" {
+			t.Fatalf("expected later env_file to override earlier, got %v", env["SHARED"])
+		}
+		if env["ONLY_BASE"] == nil || *env["ONLY_BASE"] != "1" {
+			t.Fatalf("expected ONLY_BASE=1, got %v", env["ONLY_BASE"])
+		}
+	})
+
+	t.Run("single string env_file works", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "app.env"), []byte("TOKEN=abc123\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		composePath := filepath.Join(dir, "compose.yaml")
+		if err := os.WriteFile(composePath, []byte("services:\n  app:\n    image: example:1\n    env_file: app.env\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		p, err := loadProject(t.Context(), composePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := p.Services["app"].Environment["TOKEN"]; got == nil || *got != "abc123" {
+			t.Fatalf("expected TOKEN=abc123, got %v", got)
+		}
+	})
+
+	t.Run("rejects unsupported env_file option and missing required file", func(t *testing.T) {
+		badOpt := fixture(t, "services:\n  app:\n    image: example:1\n    env_file:\n      - path: app.env\n        format: raw\n")
+		if _, err := loadProject(t.Context(), badOpt); err == nil || !strings.Contains(err.Error(), "services.app.env_file.format") {
+			t.Fatalf("expected unsupported env_file.format error, got %v", err)
+		}
+		missing := fixture(t, "services:\n  app:\n    image: example:1\n    env_file: does-not-exist.env\n")
+		if _, err := loadProject(t.Context(), missing); err == nil {
+			t.Fatal("expected error for missing required env_file")
+		}
+	})
+}

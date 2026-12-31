@@ -69,8 +69,27 @@ func validateSubset(raw map[string]any) error {
 	for name, value := range services {
 		service, _ := value.(map[string]any)
 		prefix := "services." + name + "."
-		if err := keys(service, prefix, "image", "build", "command", "environment", "ports", "volumes", "mem_limit", "healthcheck", "depends_on"); err != nil {
+		if err := keys(service, prefix, "image", "build", "command", "environment", "env_file", "ports", "volumes", "mem_limit", "healthcheck", "depends_on"); err != nil {
 			return err
+		}
+		if envFileVal, ok := service["env_file"]; ok && envFileVal != nil {
+			switch v := envFileVal.(type) {
+			case string:
+			case []any:
+				for _, entry := range v {
+					switch item := entry.(type) {
+					case string:
+					case map[string]any:
+						if err := keys(item, prefix+"env_file.", "path", "required"); err != nil {
+							return err
+						}
+					default:
+						return fmt.Errorf("%senv_file entries must be paths or {path, required} mappings", prefix)
+					}
+				}
+			default:
+				return fmt.Errorf("%senv_file must be a path or list of paths", prefix)
+			}
 		}
 		if buildVal, ok := service["build"]; ok && buildVal != nil {
 			if _, short := buildVal.(string); !short {
