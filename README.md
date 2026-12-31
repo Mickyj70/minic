@@ -86,11 +86,11 @@ Set `BACKEND_IMAGE` in your shell or the project's `.env`. Configure the applica
 | `build` | Local image builds via `build: .` or `{ context, dockerfile, args, target }`. Run `minic build [service...]` or `minic up --build` to rebuild; `minic up` builds automatically when the image is missing. |
 | `command`, `environment`, `env_file` | Nonempty command overrides, single-line environment values, and `env_file` paths (string, list, or `{ path, required }`). `environment` overrides `env_file`; shell variables take precedence over the project's `.env`. |
 | `ports` | Fixed short-form TCP or UDP mappings. Host bindings default to `127.0.0.1`. |
-| `volumes` | Declared named volumes using short-form mounts, with optional read-only access. |
+| `volumes` | Declared named volumes and host bind mounts using short-form mounts (for example `./init.sql:/docker-entrypoint-initdb.d/init.sql:ro`), with optional read-only access. |
 | `mem_limit` | Container memory limits through rootless Podman with cgroup v2. |
 | `healthcheck`, `depends_on` | Exec or shell health checks, service start ordering, and health-aware dependency waits. |
 
-minic supports one Compose file per command. Host bind mounts, custom networks, profiles, and Compose secrets are outside the supported subset. Set top-level `name:` in `compose.yaml` for a stable, human-readable project and container prefix (for example `fundar-db`); otherwise minic derives `<directory>-<short-hash>` from the canonical Compose file path.
+minic supports one Compose file per command. Custom networks, profiles, and Compose secrets are outside the supported subset. Set top-level `name:` in `compose.yaml` for a stable, human-readable project and container prefix (for example `fundar-db`); otherwise minic derives `<directory>-<short-hash>` from the canonical Compose file path.
 
 ## Linux deployment
 

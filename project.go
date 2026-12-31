@@ -225,8 +225,11 @@ func loadProject(ctx context.Context, path string) (*project, error) {
 			return nil, fmt.Errorf("service %s: empty command override is unsupported", name)
 		}
 		for _, volume := range service.Volumes {
-			if volume.Type != "volume" || volume.Source == "" || !strings.HasPrefix(volume.Target, "/") || strings.Contains(volume.Target, ":") || volume.Consistency != "" {
-				return nil, fmt.Errorf("service %s: volumes must be named mounts with absolute targets", name)
+			if (volume.Type != "volume" && volume.Type != "bind") || volume.Source == "" || !strings.HasPrefix(volume.Target, "/") || strings.Contains(volume.Target, ":") || volume.Consistency != "" {
+				return nil, fmt.Errorf("service %s: volumes must be named or bind mounts with absolute targets", name)
+			}
+			if volume.Type == "bind" && (!filepath.IsAbs(volume.Source) || strings.Contains(volume.Source, ":")) {
+				return nil, fmt.Errorf("service %s: bind mount source %q must be a valid path without colons", name, volume.Source)
 			}
 		}
 		for _, port := range service.Ports {

@@ -67,7 +67,11 @@ func serviceOptions(p *project, s types.ServiceConfig) []string {
 		args = append(args, "--publish", publish(port))
 	}
 	for _, v := range s.Volumes {
-		mount := p.volume(v.Source) + ":" + v.Target
+		source := p.volume(v.Source)
+		if v.Type == "bind" {
+			source = v.Source
+		}
+		mount := source + ":" + v.Target
 		if v.ReadOnly {
 			mount += ":ro"
 		}
