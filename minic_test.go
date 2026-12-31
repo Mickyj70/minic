@@ -990,3 +990,50 @@ func TestPullAndRestartCommands(t *testing.T) {
 		}
 	})
 }
+
+func TestQualifyImageAndPull(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"postgres:17-alpine", "docker.io/library/postgres:17-alpine"},
+		{"redis", "docker.io/library/redis"},
+		{"bitnami/postgresql:16", "docker.io/bitnami/postgresql:16"},
+		{"docker.io/library/postgres:17-alpine", "docker.io/library/postgres:17-alpine"},
+		{"ghcr.io/org/app:1", "ghcr.io/org/app:1"},
+		{"localhost/fundar:local", "localhost/fundar:local"},
+		{"registry.local:5000/app:1", "registry.local:5000/app:1"},
+	}
+	for _, tc := range cases {
+		if got := qualifyImage(tc.in); got != tc.want {
+			t.Errorf("qualifyImage(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	var pulled string
+	pulledOnce := false
+	b := backend{execute: func(_ context.Context, args ...string) (string, error) {
+		cmd := args[1:]
+		switch cmd[0] {
+		case "image":
+			ref := cmd[len(cmd)-1]
+			if !pulledOnce {
+				return "", errors.New("Error: image not known")
+			}
+			if ref != "docker.io/library/postgres:17-alpine" {
+				t.Fatalf("expected qualified inspect after pull, got %q", ref)
+			}
+			return "sha256:pg17", nil
+		case "pull":
+			pulled = cmd[1]
+			pulledOnce = true
+			return "", nil
+		}
+		t.Fatalf("unexpected podman call: %v", args)
+		return "", nil
+	}}
+	id, err := b.image(t.Context(), "postgres:17-alpine")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pulled != "docker.io/library/postgres:17-alpine" || id != "sha256:pg17" {
+		t.Fatalf("pulled=%q id=%q", pulled, id)
+	}
+}
