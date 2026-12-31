@@ -82,7 +82,7 @@ Set `BACKEND_IMAGE` in your shell or the project's `.env`. Configure the applica
 
 | Compose field | Supported behavior |
 | --- | --- |
-| `image` | Pull missing images and reuse cached images. Pull an updated tag through Podman before running `up` to use the new image. |
+| `image` | Pull missing images and reuse cached images. Run `minic pull [service...]` to refresh image tags before running `up`. |
 | `build` | Local image builds via `build: .` or `{ context, dockerfile, args, target }`. Run `minic build [service...]` or `minic up --build` to rebuild; `minic up` builds automatically when the image is missing. |
 | `command`, `environment` | Nonempty command overrides and single-line environment values. Shell variables take precedence over the project's `.env`. |
 | `ports` | Fixed short-form TCP or UDP mappings. Host bindings default to `127.0.0.1`. |
