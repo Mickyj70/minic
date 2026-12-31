@@ -140,8 +140,11 @@ func run(ctx context.Context, b backend, args []string, out io.Writer) error {
 		if err := b.check(ctx); err != nil {
 			return err
 		}
+		engineReady := !b.mac
+		var info machineInfo
 		if b.mac {
-			info, err := b.machineInfo(ctx)
+			var err error
+			info, err = b.machineInfo(ctx)
 			if err != nil {
 				return err
 			}
@@ -152,9 +155,46 @@ func run(ctx context.Context, b backend, args []string, out io.Writer) error {
 				if err := b.checkEngine(ctx); err != nil {
 					return err
 				}
+				engineReady = true
 			}
 		}
 		fmt.Fprintf(out, "Project %s and Podman prerequisites checked.\n", p.id)
+		if b.mac {
+			switch {
+			case info.Name == "":
+				fmt.Fprintln(out, "  VM: not initialized (starts on demand with minic up)")
+			case info.Resources.CPUs > 0 && info.Resources.Memory > 0:
+				fmt.Fprintf(out, "  VM: %s (%s, %d vCPU, %d MiB)\n", info.Name, info.State, info.Resources.CPUs, info.Resources.Memory)
+			default:
+				fmt.Fprintf(out, "  VM: %s (%s)\n", info.Name, info.State)
+			}
+		}
+		if engineReady {
+			fmt.Fprintln(out, "  Engine: rootless Podman (cgroup v2)")
+			for _, name := range p.order {
+				s := p.Services[name]
+				status := "cached"
+				if _, err := b.run(ctx, "image", "inspect", "--format", "{{.Id}}", s.Image); err != nil {
+					if isNotFound(err, "image") && s.Build == nil {
+						if qualified := qualifyImage(s.Image); qualified != s.Image {
+							_, err = b.run(ctx, "image", "inspect", "--format", "{{.Id}}", qualified)
+						}
+					}
+					if err != nil {
+						if isNotFound(err, "image") {
+							if s.Build != nil {
+								status = "missing (will build)"
+							} else {
+								status = "missing (will pull)"
+							}
+						} else {
+							status = "unknown"
+						}
+					}
+				}
+				fmt.Fprintf(out, "  Service %s: %s [%s]\n", name, s.Image, status)
+			}
+		}
 		return nil
 	}
 	if command == "build" {
