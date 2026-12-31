@@ -907,3 +907,86 @@ volumes:
 		}
 	})
 }
+
+func TestPullAndRestartCommands(t *testing.T) {
+	path := fixture(t, `services:
+  db:
+    image: docker.io/library/postgres:17-alpine
+  cache:
+    image: docker.io/library/redis:7-alpine
+  app:
+    build: .
+    image: localhost/app:local
+    depends_on: [db]
+`)
+	p, err := loadProject(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("pull skips buildable services by default and validates unknown service", func(t *testing.T) {
+		var pulled []string
+		b := backend{mac: false, execute: func(_ context.Context, args ...string) (string, error) {
+			cmd := args[1:]
+			switch cmd[0] {
+			case "info":
+				return `{"Host":{"CgroupVersion":"v2","Security":{"Rootless":true}}}`, nil
+			case "pull":
+				pulled = append(pulled, cmd[1])
+				return "", nil
+			}
+			t.Fatalf("unexpected podman call: %v", args)
+			return "", nil
+		}}
+
+		if err := run(t.Context(), b, []string{"-f", path, "pull", "nope"}, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), `unknown service "nope"`) {
+			t.Fatalf("expected unknown service error, got %v", err)
+		}
+
+		var out bytes.Buffer
+		if err := run(t.Context(), b, []string{"-f", path, "pull"}, &out); err != nil {
+			t.Fatal(err)
+		}
+		want := []string{"docker.io/library/postgres:17-alpine", "docker.io/library/redis:7-alpine"}
+		if !slices.Equal(pulled, want) {
+			t.Fatalf("pulled=%v want %v", pulled, want)
+		}
+		if !strings.Contains(out.String(), "Pulled db (docker.io/library/postgres:17-alpine).") {
+			t.Fatalf("unexpected output: %q", out.String())
+		}
+	})
+
+	t.Run("restart restarts target or all services and errors if container missing", func(t *testing.T) {
+		rows, _ := json.Marshal([]container{
+			{Names: []string{p.container("db")}, Labels: map[string]string{owner: p.id, serviceLabel: "db"}, State: "running"},
+			{Names: []string{p.container("app")}, Labels: map[string]string{owner: p.id, serviceLabel: "app"}, State: "running"},
+		})
+		var restarted []string
+		b := backend{mac: false, execute: func(_ context.Context, args ...string) (string, error) {
+			cmd := args[1:]
+			switch cmd[0] {
+			case "info":
+				return `{"Host":{"CgroupVersion":"v2","Security":{"Rootless":true}}}`, nil
+			case "ps":
+				return string(rows), nil
+			case "restart":
+				restarted = append(restarted, cmd[1])
+				return "", nil
+			}
+			t.Fatalf("unexpected podman call: %v", args)
+			return "", nil
+		}}
+
+		var out bytes.Buffer
+		if err := run(t.Context(), b, []string{"-f", path, "restart", "app"}, &out); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(restarted, []string{p.container("app")}) || !strings.Contains(out.String(), "Restarted app.") {
+			t.Fatalf("restarted=%v out=%q", restarted, out.String())
+		}
+
+		if err := run(t.Context(), b, []string{"-f", path, "restart", "cache"}, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "has no container") {
+			t.Fatalf("expected missing container error, got %v", err)
+		}
+	})
+}

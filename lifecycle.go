@@ -227,6 +227,80 @@ func (b backend) buildServices(ctx context.Context, p *project, targets []string
 	return nil
 }
 
+func (b backend) pullServices(ctx context.Context, p *project, targets []string, out io.Writer) error {
+	var names []string
+	if len(targets) == 0 {
+		for _, name := range p.order {
+			if p.Services[name].Build == nil {
+				names = append(names, name)
+			}
+		}
+		if len(names) == 0 {
+			fmt.Fprintf(out, "Project %s has no pullable services.\n", p.id)
+			return nil
+		}
+	} else {
+		seen := map[string]bool{}
+		for _, name := range targets {
+			if _, ok := p.Services[name]; !ok {
+				return fmt.Errorf("unknown service %q", name)
+			}
+			if !seen[name] {
+				seen[name] = true
+				names = append(names, name)
+			}
+		}
+	}
+	pulled := map[string]bool{}
+	for _, name := range names {
+		image := p.Services[name].Image
+		if !pulled[image] {
+			if _, err := b.run(ctx, "pull", image); err != nil {
+				return fmt.Errorf("service %s pull: %w", name, err)
+			}
+			pulled[image] = true
+		}
+		fmt.Fprintf(out, "Pulled %s (%s).\n", name, image)
+	}
+	return nil
+}
+
+func (b backend) restartServices(ctx context.Context, p *project, targets []string, out io.Writer) error {
+	names := p.order
+	if len(targets) > 0 {
+		names = make([]string, 0, len(targets))
+		seen := map[string]bool{}
+		for _, name := range targets {
+			if _, ok := p.Services[name]; !ok {
+				return fmt.Errorf("unknown service %q", name)
+			}
+			if !seen[name] {
+				seen[name] = true
+				names = append(names, name)
+			}
+		}
+	}
+	rows, err := b.containers(ctx, p)
+	if err != nil {
+		return err
+	}
+	byService := make(map[string]container, len(rows))
+	for _, row := range rows {
+		byService[row.Labels[serviceLabel]] = row
+	}
+	for _, name := range names {
+		c, ok := byService[name]
+		if !ok || len(c.Names) == 0 {
+			return fmt.Errorf("service %q has no container; run minic up first", name)
+		}
+		if _, err := b.run(ctx, "restart", c.Names[0]); err != nil {
+			return fmt.Errorf("service %s restart: %w", name, err)
+		}
+		fmt.Fprintf(out, "Restarted %s.\n", name)
+	}
+	return nil
+}
+
 func (b backend) waitHealthy(ctx context.Context, name string, timeout time.Duration) error {
 	if b.timing != nil {
 		started := time.Now()

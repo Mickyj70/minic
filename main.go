@@ -18,7 +18,7 @@ import (
 
 var version = "dev"
 
-const usage = "usage: minic [-f compose.yaml] [--timing] {doctor|build [service...]|up [--build]|down [-v|--volumes] [--stop-vm]|ps|logs [--tail N] [--follow] [service]|exec [-T] [-u user] [-w dir] <service> <cmd...>|deploy|tui|vm start|vm stop|vm status|version}"
+const usage = "usage: minic [-f compose.yaml] [--timing] {doctor|build [service...]|pull [service...]|up [--build]|restart [service...]|down [-v|--volumes] [--stop-vm]|ps|logs [--tail N] [--follow] [service]|exec [-T] [-u user] [-w dir] <service> <cmd...>|deploy|tui|vm start|vm stop|vm status|version}"
 
 func run(ctx context.Context, b backend, args []string, out io.Writer) error {
 	flags := flag.NewFlagSet("minic", flag.ContinueOnError)
@@ -56,7 +56,7 @@ func run(ctx context.Context, b backend, args []string, out io.Writer) error {
 	}
 	command := args[0]
 	switch command {
-	case "doctor", "build", "up", "down", "ps", "deploy", "logs", "exec", "tui":
+	case "doctor", "build", "pull", "up", "restart", "down", "ps", "deploy", "logs", "exec", "tui":
 	default:
 		return errors.New(usage)
 	}
@@ -103,7 +103,7 @@ func run(ctx context.Context, b backend, args []string, out io.Writer) error {
 	if command == "exec" && len(subArgs) < 2 {
 		return errors.New("exec requires a service and command")
 	}
-	if (command == "logs" && len(subArgs) > 1) || (command != "logs" && command != "build" && command != "exec" && len(subArgs) > 0) {
+	if (command == "logs" && len(subArgs) > 1) || (command != "logs" && command != "build" && command != "pull" && command != "restart" && command != "exec" && len(subArgs) > 0) {
 		return errors.New(usage)
 	}
 	if command == "tui" {
@@ -168,6 +168,13 @@ func run(ctx context.Context, b backend, args []string, out io.Writer) error {
 			}
 		}
 	}
+	if command == "pull" || command == "restart" {
+		for _, name := range subArgs {
+			if _, ok := p.Services[name]; !ok {
+				return fmt.Errorf("unknown service %q", name)
+			}
+		}
+	}
 	if command == "logs" && len(subArgs) == 1 {
 		if _, ok := p.Services[subArgs[0]]; !ok {
 			return fmt.Errorf("unknown service %q", subArgs[0])
@@ -209,7 +216,7 @@ func run(ctx context.Context, b backend, args []string, out io.Writer) error {
 		}
 		return b.followProjectLogs(ctx, p, subArgs[0], tailLines, out)
 	}
-	needsVM := command == "up" || command == "build"
+	needsVM := command == "up" || command == "build" || command == "pull"
 	if b.mac {
 		release, err := lock("vm", needsVM || (command == "down" && stopVM))
 		if err != nil {
@@ -231,7 +238,7 @@ func run(ctx context.Context, b backend, args []string, out io.Writer) error {
 				return err
 			}
 			if !strings.EqualFold(info.State, "running") {
-				if command == "logs" {
+				if command == "logs" || command == "restart" {
 					return errors.New("minic VM is stopped")
 				}
 				fmt.Fprintln(out, "minic VM is stopped.")
@@ -273,6 +280,13 @@ func runProject(ctx context.Context, b backend, p *project, command string, args
 	switch command {
 	case "build":
 		return b.buildServices(ctx, p, args, out)
+	case "pull":
+		return b.pullServices(ctx, p, args, out)
+	case "restart":
+		if err := ensureInteractive(b, p); err != nil {
+			return err
+		}
+		return b.restartServices(ctx, p, args, out)
 	case "up":
 		if err := ensureInteractive(b, p); err != nil {
 			return err
