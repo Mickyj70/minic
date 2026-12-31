@@ -136,6 +136,17 @@ func (b backend) ensureResource(ctx context.Context, p *project, kind, name stri
 	return err
 }
 
+func qualifyImage(ref string) string {
+	first, _, hasSlash := strings.Cut(ref, "/")
+	if !hasSlash {
+		return "docker.io/library/" + ref
+	}
+	if first == "localhost" || strings.ContainsAny(first, ".:") {
+		return ref
+	}
+	return "docker.io/" + ref
+}
+
 func (b backend) image(ctx context.Context, image string) (string, error) {
 	id, err := b.run(ctx, "image", "inspect", "--format", "{{.Id}}", image)
 	if err == nil {
@@ -144,10 +155,20 @@ func (b backend) image(ctx context.Context, image string) (string, error) {
 	if !isNotFound(err, "image") {
 		return "", err
 	}
-	if _, err := b.run(ctx, "pull", image); err != nil {
+	qualified := qualifyImage(image)
+	if qualified != image {
+		id, err := b.run(ctx, "image", "inspect", "--format", "{{.Id}}", qualified)
+		if err == nil {
+			return id, nil
+		}
+		if !isNotFound(err, "image") {
+			return "", err
+		}
+	}
+	if _, err := b.run(ctx, "pull", qualified); err != nil {
 		return "", err
 	}
-	return b.run(ctx, "image", "inspect", "--format", "{{.Id}}", image)
+	return b.run(ctx, "image", "inspect", "--format", "{{.Id}}", qualified)
 }
 
 func (b backend) buildImage(ctx context.Context, image string, build *types.BuildConfig) (string, error) {
@@ -257,7 +278,7 @@ func (b backend) pullServices(ctx context.Context, p *project, targets []string,
 	}
 	pulled := map[string]bool{}
 	for _, name := range names {
-		image := p.Services[name].Image
+		image := qualifyImage(p.Services[name].Image)
 		if !pulled[image] {
 			if _, err := b.run(ctx, "pull", image); err != nil {
 				return fmt.Errorf("service %s pull: %w", name, err)
