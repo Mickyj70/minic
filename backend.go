@@ -24,9 +24,10 @@ const serviceLabel = "io.minic.service"
 const hashLabel = "io.minic.config"
 
 type backend struct {
-	mac     bool
-	execute func(context.Context, ...string) (string, error)
-	timing  *startupTiming
+	mac       bool
+	autoWatch bool
+	execute   func(context.Context, ...string) (string, error)
+	timing    *startupTiming
 }
 
 func podmanCommand(ctx context.Context, args ...string) *exec.Cmd {

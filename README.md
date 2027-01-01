@@ -49,7 +49,7 @@ Open [Adminer](http://127.0.0.1:18080/) and choose **PostgreSQL**. Enter `db` as
 
 Run `minic logs --tail 50 db` for recent output or `minic logs --follow db` to watch new lines. Press Ctrl+C to leave the log stream. Run `minic exec db psql -U minic` to execute a command inside a running service container (pass `-T` to disable TTY allocation, or `-u` / `-w` for user and working directory). Run `minic down` from the demo directory to remove the project's containers while retaining its named volumes (pass `-v` / `--volumes` to also remove project-owned volumes). On Mac, `minic down --stop-vm` or `minic vm stop` frees the guest's memory once its containers are stopped.
 
-On Mac, `minic vm status` shows the guest state. The default reservation is 2 vCPUs and 2048 MiB. Before initial VM creation, use `minic vm start --cpus 2 --memory 1024` to choose a 1 GiB guest. If Podman starts the VM but minic cannot connect, check `podman machine inspect minic` and `podman --connection minic version`. [Known Podman first-boot issue](https://github.com/podman-container-tools/podman/issues/28439)
+On Mac, `minic vm status` shows the guest state. The default reservation is 2 vCPUs and 2048 MiB. Before initial VM creation, use `minic vm start --cpus 2 --memory 1024` to choose a 1 GiB guest. To automatically stop the VM after it sits idle with no running containers, run `minic vm config --idle-timeout 30m` (or `off` to disable). If Podman starts the VM but minic cannot connect, check `podman machine inspect minic` and `podman --connection minic version`. [Known Podman first-boot issue](https://github.com/podman-container-tools/podman/issues/28439)
 
 ## Terminal dashboard
 

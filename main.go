@@ -18,7 +18,7 @@ import (
 
 var version = "dev"
 
-const usage = "usage: minic [-f compose.yaml] [--timing] {doctor|build [service...]|pull [service...]|up [--build]|restart [service...]|down [-v|--volumes] [--stop-vm]|ps|logs [--tail N] [--follow] [service]|exec [-T] [-u user] [-w dir] <service> <cmd...>|deploy|tui|vm start|vm stop|vm status|version}"
+const usage = "usage: minic [-f compose.yaml] [--timing] {doctor|build [service...]|pull [service...]|up [--build]|restart [service...]|down [-v|--volumes] [--stop-vm]|ps|logs [--tail N] [--follow] [service]|exec [-T] [-u user] [-w dir] <service> <cmd...>|deploy|tui|vm start|vm stop|vm status|vm config|vm watch|version}"
 
 func run(ctx context.Context, b backend, args []string, out io.Writer) error {
 	flags := flag.NewFlagSet("minic", flag.ContinueOnError)
@@ -334,6 +334,7 @@ func runProject(ctx context.Context, b backend, p *project, command string, args
 		if err := b.upWithOptions(ctx, p, buildOnUp); err != nil {
 			return err
 		}
+		b.maybeSpawnIdleWatcher()
 		fmt.Fprintf(out, "Project %s started.\n", p.id)
 	case "down":
 		if !b.mac {
@@ -355,6 +356,7 @@ func runProject(ctx context.Context, b backend, p *project, command string, args
 			_, err = b.execute(ctx, "machine", "stop", machine)
 			return err
 		}
+		b.maybeSpawnIdleWatcher()
 		return nil
 	case "ps":
 		rows, err := b.containers(ctx, p)
@@ -404,6 +406,8 @@ func runVM(ctx context.Context, b backend, args []string, out io.Writer) error {
 	flags := flag.NewFlagSet("vm "+args[0], flag.ContinueOnError)
 	flags.SetOutput(out)
 	cpus, ram, force := 2, 2048, false
+	var idleTimeoutStr, watchTimeoutStr string
+	watchInterval := 30 * time.Second
 	switch args[0] {
 	case "start":
 		flags.IntVar(&cpus, "cpus", cpus, "guest CPU count on first initialization")
@@ -411,6 +415,11 @@ func runVM(ctx context.Context, b backend, args []string, out io.Writer) error {
 	case "stop":
 		flags.BoolVar(&force, "force", false, "stop even when containers are running")
 	case "status":
+	case "config":
+		flags.StringVar(&idleTimeoutStr, "idle-timeout", "", "auto-stop the VM after this idle duration (e.g. 30m, or off)")
+	case "watch":
+		flags.StringVar(&watchTimeoutStr, "timeout", "", "idle duration before stopping the VM")
+		flags.DurationVar(&watchInterval, "interval", watchInterval, "poll interval for idle checks")
 	default:
 		return errors.New(usage)
 	}
@@ -420,6 +429,66 @@ func runVM(ctx context.Context, b backend, args []string, out io.Writer) error {
 	if flags.NArg() != 0 || cpus < 1 || ram < 512 {
 		return errors.New("invalid VM arguments")
 	}
+	if args[0] == "config" {
+		setIdle := false
+		flags.Visit(func(f *flag.Flag) {
+			if f.Name == "idle-timeout" {
+				setIdle = true
+			}
+		})
+		cfg, err := loadVMConfig()
+		if err != nil {
+			return err
+		}
+		if setIdle {
+			d, err := parseIdleTimeout(idleTimeoutStr)
+			if err != nil {
+				return err
+			}
+			if d == 0 {
+				cfg.IdleTimeout = ""
+			} else {
+				cfg.IdleTimeout = d.String()
+			}
+			if err := saveVMConfig(cfg); err != nil {
+				return err
+			}
+		}
+		display := cfg.IdleTimeout
+		if display == "" {
+			display = "off"
+		}
+		fmt.Fprintf(out, "idle_timeout: %s\n", display)
+		return nil
+	}
+	if args[0] == "watch" {
+		var timeout time.Duration
+		if watchTimeoutStr != "" {
+			var err error
+			timeout, err = parseIdleTimeout(watchTimeoutStr)
+			if err != nil {
+				return err
+			}
+		} else {
+			cfg, err := loadVMConfig()
+			if err != nil {
+				return err
+			}
+			timeout, err = parseIdleTimeout(cfg.IdleTimeout)
+			if err != nil {
+				return err
+			}
+		}
+		if timeout <= 0 {
+			return nil
+		}
+		release, err := lock("vm-idle", true)
+		if err != nil {
+			return nil
+		}
+		defer release()
+		return b.watchVMIdle(ctx, timeout, watchInterval)
+	}
 	release, err := lock("vm", args[0] != "status")
 	if err != nil {
 		return err
@@ -427,7 +496,11 @@ func runVM(ctx context.Context, b backend, args []string, out io.Writer) error {
 	defer release()
 	switch args[0] {
 	case "start":
-		return b.startVM(ctx, cpus, ram)
+		if err := b.startVM(ctx, cpus, ram); err != nil {
+			return err
+		}
+		b.maybeSpawnIdleWatcher()
+		return nil
 	case "status":
 		info, err := b.machineInfo(ctx)
 		if err != nil {
@@ -461,7 +534,7 @@ func runVM(ctx context.Context, b backend, args []string, out io.Writer) error {
 func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	if err := run(ctx, backend{mac: runtime.GOOS == "darwin", execute: podman}, os.Args[1:], os.Stdout); err != nil {
+	if err := run(ctx, backend{mac: runtime.GOOS == "darwin", autoWatch: true, execute: podman}, os.Args[1:], os.Stdout); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return
 		}
