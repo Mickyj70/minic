@@ -22,7 +22,7 @@ jobs:
           cd "dist/$GITHUB_REF_NAME"
           shasum -a 256 -c SHA256SUMS
           test "$(./minic-"$GITHUB_REF_NAME"-linux-amd64/minic --version)" = "minic $GITHUB_REF_NAME"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: minic-release
           path: |
@@ -35,7 +35,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: minic-release
           path: artifacts
